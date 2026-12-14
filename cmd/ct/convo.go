@@ -1,23 +1,26 @@
 package main
 
-// The conversation tree. Every package you work on gets a tree of the topics
-// you and Claude go through in it: each HEAD is a topic in that package
-// ("Maps and sets in Std"), threads are its sub-topics. A Stop hook hands each
-// finished turn to a background worker. The worker finds the package from the
-// files Claude read or edited in that turn, asks a small model where the turn
-// belongs, and updates that package's tree.
+// The conversation tree: one per Claude session, built from facts, not guesses.
 //
-// Nothing is written to the code repo. Everything is plain text under
-// ~/.local/state/code-tree:
-//   repos/<repo>/<package>/.tree/nodes/*.md   one tree per package (ct's node format)
-//   repos/<repo>/<package>/pkg                "repo <root>" / "package <path>"
-//   sessions/<session-id>/convo                where a session is: repo, package, thread, turns
+// Every prompt you send is a node. Its parent is the prompt it follows in the
+// transcript: Claude Code links each message to the one before it, and a
+// rewind or an edit links back to an earlier one, which makes a branch. When
+// you branch off a card in the pane (+ or g), the next prompt goes under that
+// card instead. A small model only writes each node's short title and a
+// one-line answer; it never decides where anything goes.
+//
+// Claude marks what only it knows with `ct here`: a question it is waiting on
+// you for, a decision later work must follow. Your next prompt answers a
+// question.
+//
+// Nothing is written to the code repo. Plain text under ~/.local/state/code-tree:
+//   sessions/<id>/convo         state: transcript, cwd, repo, agent, current, next-parent, busy, updated
+//   sessions/<id>/pending       `ct here` calls made during a turn, applied when the turn's node exists
+//   sessions/<id>/.tree/nodes   one node per prompt (ct's node format)
 
 import (
 	"bufio"
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,7 +28,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,7 +35,7 @@ import (
 	"time"
 )
 
-const classifyModel = "haiku"
+const labelModel = "haiku"
 
 func convoHome() string {
 	if h := os.Getenv("CT_HOME"); h != "" {
@@ -45,117 +47,18 @@ func convoHome() string {
 
 func sessionDir(id string) string { return filepath.Join(convoHome(), "sessions", filepath.Base(id)) }
 
-// ---------------------------------------------------------------- repos and packages
+// sessionTree is a session's tree directory, created on demand.
+func sessionTree(id string) string {
+	t := filepath.Join(sessionDir(id), treeDir)
+	_ = os.MkdirAll(filepath.Join(t, "nodes"), 0o755)
+	return t
+}
 
 func repoRoot(cwd string) string {
 	if out, err := exec.Command("git", "-C", cwd, "rev-parse", "--show-toplevel").Output(); err == nil {
 		return strings.TrimSpace(string(out))
 	}
 	return cwd
-}
-
-func repoSlug(root string) string {
-	sum := sha1.Sum([]byte(root))
-	return slugify(filepath.Base(root)) + "-" + hex.EncodeToString(sum[:3])
-}
-
-func pkgSlug(rel string) string {
-	if rel == "" || rel == "." {
-		return "_root"
-	}
-	return strings.ReplaceAll(rel, "/", "__")
-}
-
-// pkgTree is the tree directory for one package of one repo, created on demand.
-func pkgTree(root, rel string) string {
-	dir := filepath.Join(convoHome(), "repos", repoSlug(root), pkgSlug(rel))
-	t := filepath.Join(dir, treeDir)
-	if _, err := os.Stat(filepath.Join(t, "nodes")); err != nil {
-		_ = os.MkdirAll(filepath.Join(t, "nodes"), 0o755)
-		_ = os.WriteFile(filepath.Join(dir, "pkg"), []byte(fmt.Sprintf("repo %s\npackage %s\n", root, rel)), 0o644)
-	}
-	return t
-}
-
-// pkgName is how a package is shown: its folder, or the repo name at the root.
-func pkgName(root, rel string) string {
-	if rel == "" || rel == "." {
-		return filepath.Base(root)
-	}
-	return rel
-}
-
-// packageOf picks the package a turn worked in: the folder most of its files are in.
-func packageOf(root string, files []string, fallback string) string {
-	count := map[string]int{}
-	last := ""
-	for _, f := range files {
-		if !filepath.IsAbs(f) {
-			continue
-		}
-		rel, err := filepath.Rel(root, f)
-		if err != nil || strings.HasPrefix(rel, "..") {
-			continue
-		}
-		dir := filepath.ToSlash(filepath.Dir(rel))
-		if strings.HasPrefix(dir, ".") && dir != "." { // .git, .tree, .claude ...
-			continue
-		}
-		if !codeExt[strings.ToLower(filepath.Ext(f))] { // docs and config don't make a package
-			continue
-		}
-		count[dir]++
-		last = dir
-	}
-	if last == "" {
-		return fallback
-	}
-	best := last
-	dirs := make([]string, 0, len(count))
-	for d := range count {
-		dirs = append(dirs, d)
-	}
-	sort.Strings(dirs) // ties always break the same way
-	for _, d := range dirs {
-		if count[d] > count[best] {
-			best = d
-		}
-	}
-	return best
-}
-
-// repoPackages lists the packages of a repo that have a tree, busiest first.
-func repoPackages(root string) []string {
-	base := filepath.Join(convoHome(), "repos", repoSlug(root))
-	entries, _ := os.ReadDir(base)
-	type pk struct {
-		rel  string
-		when time.Time
-	}
-	var out []pk
-	for _, e := range entries {
-		data, err := os.ReadFile(filepath.Join(base, e.Name(), "pkg"))
-		if err != nil {
-			continue
-		}
-		rel := ""
-		for _, l := range strings.Split(string(data), "\n") {
-			if k, v, ok := strings.Cut(l, " "); ok && k == "package" {
-				rel = v
-			}
-		}
-		var when time.Time
-		if info, err := os.Stat(filepath.Join(base, e.Name(), treeDir, "GRAPH.md")); err == nil {
-			when = info.ModTime()
-		}
-		out = append(out, pk{rel, when})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].when.After(out[j].when) })
-	var rels []string
-	for _, p := range out {
-		rels = append(rels, p.rel)
-	}
-	return rels
 }
 
 // ---------------------------------------------------------------- session state
@@ -194,32 +97,51 @@ func (st convoState) save(id string) {
 	_ = os.Rename(p+".tmp", p)
 }
 
-// ---------------------------------------------------------------- transcript
-
-type turn struct {
-	prompt, reply string
-	files         []string
+// updateConvo changes a session's state from a fresh read, so the hooks, the
+// worker and the pane never undo each other's writes.
+func updateConvo(id string, change func(convoState)) {
+	release := lockTree(sessionDir(id) + "/convo")
+	defer release()
+	st := readConvo(id)
+	change(st)
+	st.save(id)
 }
 
-// readTurns pulls each human prompt, the agent's text replies and the files its
-// tools touched out of a Claude Code transcript (JSONL, Claude Code's format).
-func readTurns(path string) []turn {
+// ---------------------------------------------------------------- transcript
+
+// prompt is one thing the human said, and what came of it.
+type prompt struct {
+	uuid, parent string // parent: the uuid of the prompt this one follows ("" at the start)
+	at           time.Time
+	text, reply  string
+	edited       []string // files Claude wrote or edited in answer
+}
+
+// readPrompts pulls each human prompt out of a Claude Code transcript (JSONL),
+// with the prompt it follows, Claude's text reply and the files it edited.
+func readPrompts(path string) []prompt {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	var turns []turn
+	var ps []prompt
+	up := map[string]string{} // every entry's uuid -> the entry before it
 	rd := bufio.NewReaderSize(f, 1<<20)
 	for {
 		line, err := rd.ReadBytes('\n')
 		if len(line) > 0 {
 			var l struct {
-				Type       string `json:"type"`
-				IsMeta     bool   `json:"isMeta"`
-				Compact    bool   `json:"isCompactSummary"`          // a compaction summary, not the human
-				Transcript bool   `json:"isVisibleInTranscriptOnly"` // shown in the transcript, never typed
-				Message    struct {
+				Type          string `json:"type"`
+				UUID          string `json:"uuid"`
+				Parent        string `json:"parentUuid"`
+				LogicalParent string `json:"logicalParentUuid"` // across a compaction
+				Timestamp     string `json:"timestamp"`
+				Sidechain     bool   `json:"isSidechain"`
+				IsMeta        bool   `json:"isMeta"`
+				Compact       bool   `json:"isCompactSummary"`          // a compaction summary, not the human
+				Transcript    bool   `json:"isVisibleInTranscriptOnly"` // shown in the transcript, never typed
+				Message       struct {
 					Content json.RawMessage `json:"content"`
 				} `json:"message"`
 				Attachment struct {
@@ -227,25 +149,34 @@ func readTurns(path string) []turn {
 					Content   string `json:"content"`
 				} `json:"attachment"`
 			}
-			if json.Unmarshal(line, &l) == nil && !l.IsMeta && !l.Compact && !l.Transcript {
-				// an intercom message delivered with a prompt is part of what the human said
-				if l.Attachment.HookEvent == "UserPromptSubmit" && strings.HasPrefix(l.Attachment.Content, "[intercom]") && len(turns) > 0 {
-					turns[len(turns)-1].prompt += "\n" + l.Attachment.Content
-					continue
-				}
-				switch l.Type {
-				case "user":
-					if p := userText(l.Message.Content); p != "" {
-						turns = append(turns, turn{prompt: p})
+			if json.Unmarshal(line, &l) == nil && !l.Sidechain {
+				if l.UUID != "" {
+					p := l.Parent
+					if p == "" {
+						p = l.LogicalParent
 					}
-				case "assistant":
-					if len(turns) > 0 {
-						text, files := assistantParts(l.Message.Content)
-						last := &turns[len(turns)-1]
-						if text != "" {
-							last.reply = strings.TrimSpace(last.reply + "\n" + text)
+					up[l.UUID] = p
+				}
+				switch {
+				case l.IsMeta || l.Compact || l.Transcript:
+				// an intercom message delivered with a prompt is part of what the human said
+				case l.Attachment.HookEvent == "UserPromptSubmit" && strings.HasPrefix(l.Attachment.Content, "[intercom]") && len(ps) > 0:
+					ps[len(ps)-1].text += "\n" + l.Attachment.Content
+				case l.Type == "user":
+					if t := userText(l.Message.Content); t != "" {
+						at, _ := time.Parse(time.RFC3339Nano, l.Timestamp)
+						ps = append(ps, prompt{uuid: l.UUID, parent: l.Parent, at: at, text: t})
+					}
+				case l.Type == "assistant" && len(ps) > 0:
+					text, edited := assistantParts(l.Message.Content)
+					last := &ps[len(ps)-1]
+					if text != "" {
+						last.reply = strings.TrimSpace(last.reply + "\n" + text)
+					}
+					for _, e := range edited {
+						if !contains(last.edited, e) {
+							last.edited = append(last.edited, e)
 						}
-						last.files = append(last.files, files...)
 					}
 				}
 			}
@@ -254,7 +185,39 @@ func readTurns(path string) []turn {
 			break
 		}
 	}
-	return turns
+	// each prompt's parent: the nearest earlier prompt up its chain of messages
+	isPrompt := map[string]bool{}
+	for _, p := range ps {
+		isPrompt[p.uuid] = true
+	}
+	for i := range ps {
+		at, found := ps[i].parent, false
+		for steps := 0; at != "" && steps < 100000; steps++ {
+			if isPrompt[at] {
+				found = true
+				break
+			}
+			at = up[at]
+		}
+		switch {
+		case found:
+			ps[i].parent = at
+		case i > 0: // the chain is cut (an old compaction): it follows the prompt before it
+			ps[i].parent = ps[i-1].uuid
+		default:
+			ps[i].parent = ""
+		}
+	}
+	return ps
+}
+
+func contains(xs []string, x string) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
 }
 
 func userText(raw json.RawMessage) string {
@@ -304,16 +267,20 @@ func cleanPrompt(s string) string {
 			return ""
 		}
 	}
-	// a slash command ("/code-review max") runs a tool; it is not a topic
+	// a slash command ("/code-review max") runs a tool; it is not something said
 	if strings.HasPrefix(s, "/") && !strings.Contains(s, "\n") && len(strings.Fields(s)) <= 4 {
 		return ""
 	}
 	return s
 }
 
+var editTools = map[string]bool{"Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true}
+
+// assistantParts is an assistant message's text and the files its tools edited.
 func assistantParts(raw json.RawMessage) (string, []string) {
 	var parts []struct {
 		Type  string          `json:"type"`
+		Name  string          `json:"name"`
 		Text  string          `json:"text"`
 		Input json.RawMessage `json:"input"`
 	}
@@ -326,13 +293,15 @@ func assistantParts(raw json.RawMessage) (string, []string) {
 		case "text":
 			text = append(text, p.Text)
 		case "tool_use":
+			if !editTools[p.Name] {
+				continue
+			}
 			var in struct {
 				FilePath     string `json:"file_path"`
 				NotebookPath string `json:"notebook_path"`
-				Path         string `json:"path"`
 			}
 			if json.Unmarshal(p.Input, &in) == nil {
-				for _, f := range []string{in.FilePath, in.NotebookPath, in.Path} {
+				for _, f := range []string{in.FilePath, in.NotebookPath} {
 					if f != "" {
 						files = append(files, f)
 					}
@@ -354,128 +323,88 @@ func clip(s string, n int, keepEnd bool) string {
 	return string(r[:n]) + "…"
 }
 
-// ---------------------------------------------------------------- placing a turn
+// ---------------------------------------------------------------- labels
 
-type placement struct {
-	thread, parent, topic, title, status, summary string
-	close                                         []string
-}
-
-func classifyPrompt(g *Graph, pkg string, t turn) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, `You keep a tree of what a developer and a coding agent discuss about one package of code: %s.
-Each HEAD is a topic in that package. Threads are its sub-topics, and can branch further.
-Place the newest turn in the tree.
-
-Current tree (id | parent | status | title | summary):
-`, pkg)
-	if len(g.IDs) == 0 {
-		b.WriteString("(empty: start the first topic)\n")
-	}
-	for _, i := range g.IDs {
-		n := g.Nodes[i]
-		parent := "-"
-		if len(g.Info[i].Parents) > 0 {
-			parent = g.Info[i].Parents[0]
-		}
-		fmt.Fprintf(&b, "%s | %s | %s | %s | %s\n", i, parent, n.Status, n.Title, n.Outcome)
-	}
-	fmt.Fprintf(&b, "\nNewest turn\nDEVELOPER: %s\nAGENT: %s\n", clip(t.prompt, 1500, false), clip(t.reply, 2500, true))
-	b.WriteString(`
-Reply with exactly these lines and nothing else:
-thread: <id of the existing thread this turn continues, or new>
-parent: <for a new thread: id of the thread or HEAD it branches from, or new-topic>
-topic: <only when parent is new-topic: 3 to 7 words naming the new topic>
-title: <3 to 7 words naming the thread>
-status: <open | needs-you | ready>
-summary: <one line: where this thread stands now; for needs-you, the exact question the agent asked, on one line>
-close: <ids of other threads this turn settled, comma separated, or none>
-
-Rules:
-- Keep the tree wide and shallow, like an outline. A new thread's parent is usually the HEAD.
-  Nest under a thread only when the turn is a sub-question of that thread specifically,
-  never just because it came next in time.
-- Continue an existing thread when the turn is still about it.
-- Start a new topic only when the turn is unrelated to every HEAD.
-- When the conversation moves on from a thread that reached its outcome, list it in close.
-- status is strict:
-  needs-you ONLY when the agent stopped because it cannot go on without the developer: it asked
-    them to choose between options, or to approve something it will not do alone (push, delete,
-    publish, spend), or it needs information only they have.
-  ready when the work or discussion reached an outcome, EVEN IF the agent ends with an optional
-    offer such as "want me to...?", "say if you'd like...", "next I could...", "let me know",
-    "should I build X next?". Offers, suggestions and invitations to test are never needs-you.
-  open while it is still being worked on or discussed.
-- Re-judge every thread marked needs-you in the tree: if the developer's newest message answered
-  it or moved past it, or it was only an optional offer, list it in close.
-- Every value stays on its one line; never start a new line inside a value.
-- A HEAD is never the thread itself. Titles name the subject, not the latest event.
-`)
-	return b.String()
-}
-
-func parsePlacement(out string) placement {
-	var p placement
-	seen := map[string]bool{}
-	for _, line := range strings.Split(out, "\n") {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(k))
-		if seen[key] {
-			continue // the first answer counts; a copied line like "Status: ..." must not overwrite it
-		}
-		seen[key] = true
-		v = unwrapValue(v)
-		switch key {
-		case "thread":
-			p.thread = v
-		case "parent":
-			p.parent = v
-		case "topic":
-			p.topic = v
-		case "title":
-			p.title = v
-		case "status":
-			p.status = strings.ToLower(v)
-		case "summary":
-			p.summary = v
-		case "close":
-			if !strings.EqualFold(v, "none") {
-				for _, c := range strings.Split(v, ",") {
-					if c = strings.Trim(strings.TrimSpace(c), "`*\"' "); c != "" {
-						p.close = append(p.close, c)
-					}
-				}
+// labelPrompt asks the small model for a node's title and one-line answer. This is
+// the only thing a model decides, and a wrong label is visible and harmless.
+func labelPrompt(p prompt, cwd string) (title, answer string) {
+	in := fmt.Sprintf(`A developer said this to a coding agent:
+<said>
+%s
+</said>
+The agent answered (possibly cut short):
+<answer>
+%s
+</answer>
+Reply with exactly two lines and nothing else:
+title: what the developer asked or wanted, at most 6 words, no quotes
+answer: one plain sentence saying what the agent answered or did
+`, clip(p.text, 3000, false), clip(p.reply, 3000, true))
+	out, err := askModel(labelModel, in, cwd)
+	if err == nil {
+		for _, l := range strings.Split(out, "\n") {
+			k, v, ok := strings.Cut(l, ":")
+			if !ok {
+				continue
+			}
+			v = strings.Trim(strings.TrimSpace(v), "\"'`*")
+			switch strings.ToLower(strings.Trim(strings.TrimSpace(k), "*-_ ")) {
+			case "title":
+				title = v
+			case "answer":
+				answer = v
 			}
 		}
 	}
-	switch p.status {
-	case "open", "needs-you", "ready":
-	case "done", "settled", "closed", "resolved", "finished":
-		p.status = "ready" // the tree shows settled nodes as done; read that back as settled
-	default:
-		p.status = "open"
+	if title == "" {
+		title = plainTitle(p.text)
 	}
-	return p
+	if answer == "" {
+		answer = firstSentence(p.reply)
+	}
+	return clip(oneLine(title), 70, false), clip(oneLine(answer), 240, false)
 }
 
-// unwrapValue trims a reply value and removes one pair of wrapping quotes,
-// backticks or <> placeholders, leaving quotes inside the text alone.
-func unwrapValue(v string) string {
-	v = strings.TrimSpace(v)
-	for _, pair := range []string{"``", `""`, "<>", "''"} {
-		if len(v) >= 2 && v[0] == pair[0] && v[len(v)-1] == pair[1] {
-			return strings.TrimSpace(v[1 : len(v)-1])
+// plainTitle is a title without a model: the start of the first line that
+// says something, without image markers, paste wrappers or intercom headers.
+func plainTitle(text string) string {
+	text = imageRef.ReplaceAllString(text, "")
+	text = pasteTag.ReplaceAllString(text, "")
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if m := icHeader.FindStringSubmatch(line); m != nil {
+			return "message from " + strings.TrimSpace(m[1])
+		}
+		if line != "" && !strings.HasPrefix(line, "— from ") && !strings.HasPrefix(line, "→ ") {
+			return clip(line, 60, false)
 		}
 	}
-	return v
+	return "(no text)"
 }
 
-// classify asks the small model where a turn goes. Its own session must not
-// join intercom or code-tree, hence the skip variables.
-func classify(prompt, cwd string) (string, error) { return askModel(classifyModel, prompt, cwd) }
+var (
+	imageRef = regexp.MustCompile(`\[Image #\d+\]\s*`)
+	pasteTag = regexp.MustCompile(`</?pasted_content[^>]*>`)
+	icHeader = regexp.MustCompile(`^\[intercom\] (?:New message from|\d+ new message\(s\) for you \()([^.)]+)`)
+)
+
+func firstSentence(s string) string {
+	var keep []string // prose only: no tables, headings, rules or code fences
+	for _, l := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(l)
+		if t == "" || strings.HasPrefix(t, "|") || strings.HasPrefix(t, "```") || strings.Trim(t, "-*_ ") == "" {
+			continue
+		}
+		keep = append(keep, strings.TrimLeft(t, "#>-* "))
+	}
+	s = strings.NewReplacer("**", "", "__", "").Replace(oneLine(strings.Join(keep, " ")))
+	for _, end := range []string{". ", "? ", "! "} {
+		if k := strings.Index(s, end); k > 0 && k < 240 {
+			return s[:k+1]
+		}
+	}
+	return clip(s, 200, false)
+}
 
 // askModel runs a one-shot claude -p with the given model.
 func askModel(model, prompt, cwd string) (string, error) {
@@ -483,158 +412,23 @@ func askModel(model, prompt, cwd string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "claude", "-p", "--model", model)
 	cmd.Stdin = strings.NewReader(prompt)
-	cmd.Dir = cwd
+	if info, err := os.Stat(cwd); err == nil && info.IsDir() { // a folder since removed must not stop the label
+		cmd.Dir = cwd
+	}
 	cmd.Env = helperEnv()
 	var out []byte
 	err := runGroup(cmd, func() error { var e error; out, e = cmd.Output(); return e })
 	return string(out), err
 }
 
-func newNode(g *Graph, title, agent string, blocks []string) *Node {
-	base := slugify(title)
-	id := base
-	for k := 2; g.Nodes[id] != nil || nodeFileExists(g.Dir, id); k++ {
-		id = fmt.Sprintf("%s-%d", base, k)
-	}
-	n := &Node{ID: id, Title: title, Mode: "discuss", Agent: agent, Status: "open", Blocks: blocks,
-		Created: now(), Extra: map[string]string{}, Body: "\n## Context\n\n## Log\n"}
-	g.Nodes[id], g.IDs = n, append(g.IDs, id)
-	return n
-}
-
-// apply puts a turn into a package tree and returns the thread it landed on.
-func apply(tree, agent string, p placement) string {
-	defer lockTree(tree)() // a pane or another worker may be changing the same tree
-	g := load(tree)
-	changed := map[string]*Node{}
-	mark := func(n *Node) { changed[n.ID] = n }
-	n := g.Nodes[p.thread]
-	named := "" // a subject the model pointed at as the thread: file the turn under it
-	if n != nil && g.Info[p.thread].Kind == "head" {
-		named, n = p.thread, nil
-	}
-	if n == nil {
-		parent := p.parent
-		if g.Nodes[parent] == nil && named != "" {
-			parent = named
-		}
-		if g.Nodes[parent] == nil || parent == "new-topic" {
-			heads := g.heads()
-			if parent == "new-topic" || len(heads) == 0 {
-				topic := p.topic
-				if topic == "" {
-					topic = p.title
-				}
-				if topic == "" {
-					topic = "Topic"
-				}
-				h := newNode(g, topic, agent, []string{})
-				mark(h)
-				parent = h.ID
-			} else {
-				parent = heads[len(heads)-1]
-			}
-		}
-		title := p.title
-		if title == "" {
-			title = clip(p.summary, 40, false)
-		}
-		n = newNode(g, title, agent, []string{parent})
-		// a new point under a settled one means it is open again
-		if pn := g.Nodes[parent]; pn != nil && g.Info[parent] != nil && g.Info[parent].Kind != "head" &&
-			(pn.Status == "done" || pn.Status == "ready") {
-			pn.Status = "open"
-			appendLog(pn, "reopened: new point `"+n.ID+"` under it", agent)
-			mark(pn)
-		}
-	}
-	wasWaiting := n.Status == "needs-you"
-	n.Status = p.status
-	switch {
-	case p.summary != "":
-		n.Outcome = p.summary
-	case wasWaiting && p.status != "needs-you":
-		n.Outcome = "Answered." // never leave the old question as the outcome
-	}
-	appendLog(n, plainStatusWord(p.status)+": "+p.summary, agent)
-	mark(n)
-	for _, c := range p.close {
-		cn := g.Nodes[c]
-		if cn == nil || c == n.ID || g.Info[c] == nil || g.Info[c].Kind == "head" || resolved(cn.Status) || cn.Status == "ready" {
-			continue
-		}
-		if cn.Status == "needs-you" {
-			cn.Outcome = "Answered: " + p.summary
-		}
-		cn.Status = "ready"
-		appendLog(cn, "settled", agent)
-		mark(cn)
-	}
-	settle(g, mark)
-	var list []*Node
-	for _, c := range changed {
-		list = append(list, c)
-	}
-	g.mutate(list...)
-	return n.ID
-}
-
-func plainStatusWord(s string) string {
-	switch s {
-	case "ready", "done":
-		return "settled"
-	case "needs-you":
-		return "waiting for you"
-	}
-	return s
-}
-
-// settle keeps settled-ness honest across the tree: a settled point counts as
-// done only when nothing under it is still open (until then it shows "k of n
-// settled"), and a subject is settled exactly when all its points are.
-func settle(g *Graph, mark func(*Node)) {
-	for pass := 0; pass <= len(g.IDs); pass++ {
-		g.compute()
-		moved := false
-		for _, i := range g.IDs {
-			n, f := g.Nodes[i], g.Info[i]
-			open := false
-			for _, c := range f.Children {
-				if !resolved(g.Nodes[c].Status) {
-					open = true
-				}
-			}
-			want := n.Status
-			switch {
-			case f.Kind == "head" && len(f.Children) > 0 && (n.Status == "open" || n.Status == "done"):
-				want = "open"
-				if !open {
-					want = "done"
-				}
-			case f.Kind != "head" && (n.Status == "ready" || n.Status == "done"):
-				want = "ready"
-				if !open {
-					want = "done"
-				}
-			}
-			if want != n.Status {
-				n.Status = want
-				mark(n)
-				moved = true
-			}
-		}
-		if !moved {
-			return
-		}
-	}
-}
-
 // ---------------------------------------------------------------- worker
 
-const maxBackfill = 30
+// labelRecent: only this many of the newest prompts get a model label in one
+// run; older ones (a first backfill of a long session) get plain titles.
+const labelRecent = 25
 
-// cmdTurn places every turn of a session that is not in a tree yet. One
-// worker per session at a time; a second one just leaves.
+// cmdTurn adds every finished prompt of a session that is not in its tree yet.
+// One worker per session at a time; a second one just leaves.
 func cmdTurn(a *Args) {
 	id, path, cwd := a.Get("session", ""), a.Get("transcript", ""), a.Get("cwd", "")
 	if id == "" || path == "" {
@@ -661,122 +455,276 @@ func cmdTurn(a *Args) {
 	if agent == "" {
 		agent = icNameFor(id)
 	}
-	pkg, ok := st["package"]
-	if !ok {
-		pkg = "."
-	}
 	updateConvo(id, func(st convoState) {
 		st["transcript"], st["cwd"], st["repo"], st["agent"] = path, cwd, root, agent
 	})
+	tree := sessionTree(id)
 	for {
-		turns := readTurns(path)
-		st := readConvo(id)
-		done, _ := strconv.Atoi(st["turns"])
-		// only turns that have ended: the stop hook records how many there are
-		complete, err := strconv.Atoi(st["complete"])
-		if err != nil || complete > len(turns) {
-			complete = len(turns)
+		ps := readPrompts(path)
+		complete, err := strconv.Atoi(readConvo(id)["complete"])
+		if err != nil || complete > len(ps) {
+			complete = len(ps)
 		}
-		if done < complete-maxBackfill {
-			done = complete - maxBackfill
+		g := load(tree)
+		have := map[string]string{} // transcript uuid -> node id
+		for _, nid := range g.IDs {
+			if u := g.Nodes[nid].Extra["uuid"]; u != "" {
+				have[u] = nid
+			}
 		}
-		if done >= complete {
+		var todo []int
+		for i := 0; i < complete; i++ {
+			if have[ps[i].uuid] == "" && ps[i].uuid != "" {
+				todo = append(todo, i)
+			}
+		}
+		if len(todo) == 0 {
 			break
 		}
-		t := turns[done]
-		var landed, tree string
-		if strings.TrimSpace(t.reply) != "" { // a turn with no answer (a tool command) is skipped
-			rel := packageOf(root, t.files, pkg)
-			if tagged, ok := taggedPackage(t.prompt, root); ok {
-				rel = tagged // the human pressed t or g on a box in that package's graph
-			}
-			tree = pkgTree(root, rel)
-			g := load(tree)
-			out, err := classify(classifyPrompt(g, pkgName(root, rel), t), cwd)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%s classify turn %d: %v\n", now(), done, err)
-				break
-			}
-			p := parsePlacement(out)
-			if id := pointedAt(t.prompt, g); id != "" {
-				p.thread = id // the human pressed t on this box: no guessing
-			}
-			landed, pkg = apply(tree, agent, p), rel
+		i := todo[0]
+		p := ps[i]
+		var title, answer string
+		if len(todo) <= labelRecent && strings.TrimSpace(p.reply) != "" {
+			title, answer = labelPrompt(p, cwd)
+		} else {
+			title, answer = plainTitle(p.text), firstSentence(p.reply)
 		}
-		updateConvo(id, func(st convoState) {
-			if landed != "" {
-				st["current"], st["package"], st["tree"] = landed, pkg, tree
-			}
-			st["turns"] = strconv.Itoa(done + 1)
-			st["updated"] = now()
-		})
+		last := i == complete-1
+		addPromptNode(id, tree, p, have[p.parent], title, answer, agent, root, last)
 	}
 }
 
-// The graph pane tags t and g messages "[code-tree · <package> · <id> · <title>]"
-// or "[code-tree · <package> · <id>] ...". The package is a folder name and may
-// hold "]" or " · " itself, so every " · <id>" in the tag line is a candidate
-// split; the caller says which split is real (a node or package that exists).
-var tagID = regexp.MustCompile(`^[a-z0-9-]+(?: · |\])`)
-
-// tagSplits lists the (package, id) readings of the tag in prompt, first to last.
-func tagSplits(prompt string) [][2]string {
-	const open = "[code-tree · "
-	k := strings.Index(prompt, open)
-	if k < 0 {
-		return nil
-	}
-	line, _, _ := strings.Cut(prompt[k+len(open):], "\n")
-	var out [][2]string
-	for at := 0; ; {
-		j := strings.Index(line[at:], " · ")
-		if j < 0 {
-			return out
+// addPromptNode writes one prompt's node. last: it is the newest finished
+// prompt, so `ct here` calls made during its turn belong to it.
+func addPromptNode(id, tree string, p prompt, parent, title, answer, agent, root string, last bool) {
+	release := lockTree(tree)
+	defer release()
+	g := load(tree)
+	st := readConvo(id)
+	// a branch from the pane: the first prompt sent after it goes under that card
+	if np, when, ok := strings.Cut(st["next-parent"], " "); ok && g.Nodes[np] != nil {
+		if t, err := strconv.ParseInt(when, 10, 64); err == nil && !p.at.IsZero() && p.at.Unix() >= t-2 {
+			parent = np
+			updateConvo(id, func(st convoState) { delete(st, "next-parent") })
 		}
-		j += at
-		if j > 0 {
-			if m := tagID.FindString(line[j+len(" · "):]); m != "" {
-				id := strings.TrimSuffix(strings.TrimSuffix(m, " · "), "]")
-				out = append(out, [2]string{line[:j], id})
-			}
-		}
-		at = j + len(" · ")
 	}
+	nid := fmt.Sprintf("p%03d", len(g.IDs)+1)
+	for k := len(g.IDs) + 2; g.Nodes[nid] != nil || nodeFileExists(g.Dir, nid); k++ {
+		nid = fmt.Sprintf("p%03d", k)
+	}
+	n := &Node{ID: nid, Title: title, Mode: "discuss", Agent: agent, Status: "open", Outcome: answer,
+		Created: now(), Extra: map[string]string{"uuid": p.uuid}}
+	if !p.at.IsZero() {
+		n.Created = p.at.Local().Format("2006-01-02 15:04:05")
+	}
+	if parent != "" && g.Nodes[parent] != nil {
+		n.Blocks = []string{parent}
+	}
+	for _, f := range p.edited {
+		if rel, err := filepath.Rel(root, f); err == nil && !strings.HasPrefix(rel, "..") {
+			f = filepath.ToSlash(rel)
+		}
+		if strings.IndexFunc(f, isControl) < 0 && !strings.Contains(f, ",") { // a list value is comma-separated
+			n.Touches = append(n.Touches, f)
+		}
+	}
+	n.Body = "\n## You\n\n" + strings.TrimSpace(p.text) + "\n\n## Claude\n\n" + clip(strings.TrimSpace(p.reply), 6000, false) + "\n\n## Log\n"
+	changed := []*Node{n}
+	if pn := g.Nodes[parent]; pn != nil && pn.Status == "needs-you" {
+		pn.Status = "open" // your next prompt under it answers it
+		appendLog(pn, "you answered: "+clip(oneLine(p.text), 200, false), "human")
+		changed = append(changed, pn)
+	}
+	g.Nodes[nid], g.IDs = n, append(g.IDs, nid)
+	if last {
+		applyPending(id, n)
+	}
+	g.mutate(changed...)
+	updateConvo(id, func(st convoState) {
+		st["current"], st["updated"] = nid, now()
+	})
 }
 
-// pointedAt is the box a message sent from the graph pane (t or g) was about.
-func pointedAt(prompt string, g *Graph) string {
-	for _, s := range tagSplits(prompt) {
-		if g.Nodes[s[1]] != nil && g.Info[s[1]].Kind != "head" {
-			return s[1]
+// ---------------------------------------------------------------- ct here
+
+// hereSession is the Claude session a `ct here` call comes from.
+func hereSession(a *Args) string {
+	for _, v := range []string{a.Get("session", ""), os.Getenv("CLAUDE_CODE_SESSION_ID"), os.Getenv("IC_ID")} {
+		if v != "" && filepath.Base(v) == v {
+			return v
 		}
 	}
 	return ""
 }
 
-// taggedPackage is the package a graph pane message names, as one of this
-// repo's known packages (its rel path); false when there is no tag or no such package.
-func taggedPackage(prompt, root string) (string, bool) {
-	splits := tagSplits(prompt)
-	if len(splits) == 0 {
-		return "", false
+// cmdHere lets Claude mark what only it knows on the card for this turn:
+//
+//	ct here ask "QUESTION"   it stopped and is waiting for your answer
+//	ct here decide "TEXT"     a decision later work must follow
+//	ct here done              this point is settled
+//	ct here tree              print the whole tree (to read it)
+func cmdHere(a *Args) {
+	id := hereSession(a)
+	if id == "" {
+		die("no Claude session here (run it from Claude, or pass --session ID)")
 	}
-	for _, rel := range repoPackages(root) {
-		for _, s := range splits {
-			if pkgName(root, rel) == s[0] {
-				return rel, true
-			}
+	if len(a.Pos) == 0 {
+		die("usage: ct here ask QUESTION | decide TEXT | done | tree")
+	}
+	text := strings.TrimSpace(strings.Join(a.Pos[1:], " "))
+	switch op := a.Pos[0]; op {
+	case "tree":
+		printTree(load(sessionTree(id)), readConvo(id)["current"])
+		return
+	case "ask", "decide":
+		if text == "" {
+			die("ct here %s needs the text", op)
 		}
+		fallthrough
+	case "done":
+		// during a turn the card does not exist yet: keep the call until it does
+		f, err := os.OpenFile(filepath.Join(sessionDir(id), "pending"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			die("%v", err)
+		}
+		fmt.Fprintf(f, "%s %s\n", op, oneLine(text))
+		f.Close()
+		if readConvo(id)["busy"] == "" { // between turns: it is about the newest card
+			tree := sessionTree(id)
+			release := lockTree(tree)
+			g := load(tree)
+			if n := g.Nodes[readConvo(id)["current"]]; n != nil {
+				applyPending(id, n)
+				g.mutate(n)
+			}
+			release()
+		}
+		fmt.Println("noted")
+	default:
+		die("unknown: ct here %s (ask, decide, done, tree)", op)
 	}
-	return "", false
 }
 
-// updateConvo changes a session's state from a fresh read, so the hooks and
-// the worker never undo each other's writes.
-func updateConvo(id string, change func(convoState)) {
-	st := readConvo(id)
-	change(st)
-	st.save(id)
+// applyPending puts the session's queued `ct here` calls on n and clears them.
+func applyPending(id string, n *Node) {
+	p := filepath.Join(sessionDir(id), "pending")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	_ = os.Remove(p)
+	for _, l := range strings.Split(string(data), "\n") {
+		op, text, _ := strings.Cut(l, " ")
+		switch op {
+		case "ask":
+			n.Status = "needs-you"
+			n.Extra["question"] = text
+			appendLog(n, "QUESTION: "+text, "claude")
+		case "decide":
+			if !contains(n.Decisions, text) {
+				n.Decisions = append(n.Decisions, text)
+			}
+			appendLog(n, "decided: "+text, "claude")
+		case "done":
+			n.Status = "done"
+			appendLog(n, "settled", "claude")
+		}
+	}
+}
+
+// printTree writes the tree as an indented list, for Claude or a shell.
+func printTree(g *Graph, current string) {
+	rows := treeRows(g, nil)
+	if len(rows) == 0 {
+		fmt.Println("(no prompts yet)")
+		return
+	}
+	for _, r := range rows {
+		n := g.Nodes[r.id]
+		mark := " "
+		switch {
+		case r.id == current:
+			mark = "●"
+		case n.Status == "needs-you":
+			mark = "?"
+		case n.Status == "done":
+			mark = "✓"
+		}
+		fmt.Printf("%s %s %s  %s\n", r.prefix, mark, n.ID, n.Title)
+		if n.Status == "needs-you" && n.Extra["question"] != "" {
+			fmt.Printf("%s     waiting for you: %s\n", r.cont, n.Extra["question"])
+		}
+		for _, d := range n.Decisions {
+			fmt.Printf("%s     decided: %s\n", r.cont, d)
+		}
+	}
+}
+
+// treeRow is one line of a tree drawn as an indented list. A run of prompts
+// that just follow each other stays at one depth; only a real branch indents.
+type treeRow struct {
+	id           string
+	prefix, cont string // the tree drawing before the node, and below it for detail lines
+	depth        int
+	kids         int // children, for the fold marker
+}
+
+// treeRows lists the nodes in reading order. folded nodes hide what is below them.
+func treeRows(g *Graph, folded map[string]bool) []treeRow {
+	g.compute()
+	var roots []string
+	for _, id := range g.IDs {
+		if len(g.Info[id].Parents) == 0 {
+			roots = append(roots, id)
+		}
+	}
+	sortByCreated(g, roots)
+	var rows []treeRow
+	seen := map[string]bool{}
+	var walk func(id, lead string, depth int, branch string)
+	walk = func(id, lead string, depth int, branch string) {
+		for id != "" && !seen[id] {
+			seen[id] = true
+			kids := append([]string{}, g.Info[id].Children...)
+			sortByCreated(g, kids)
+			prefix, cont := lead+branch, lead
+			if branch == "├─ " {
+				cont = lead + "│  "
+			} else if branch == "╰─ " {
+				cont = lead + "   "
+			}
+			rows = append(rows, treeRow{id: id, prefix: prefix, cont: cont, depth: depth, kids: len(kids)})
+			if folded[id] || len(kids) == 0 {
+				return
+			}
+			if len(kids) == 1 { // the conversation just goes on
+				id, lead, branch = kids[0], cont, ""
+				continue
+			}
+			for k, c := range kids {
+				b := "├─ "
+				if k == len(kids)-1 {
+					b = "╰─ "
+				}
+				walk(c, cont, depth+1, b)
+			}
+			return
+		}
+	}
+	for _, r := range roots {
+		walk(r, "", 0, "")
+	}
+	return rows
+}
+
+func sortByCreated(g *Graph, ids []string) {
+	sort.SliceStable(ids, func(i, j int) bool {
+		a, b := g.Nodes[ids[i]], g.Nodes[ids[j]]
+		if a.Created != b.Created {
+			return a.Created < b.Created
+		}
+		return a.ID < b.ID
+	})
 }
 
 func pidAlive(s string) bool {
@@ -818,8 +766,16 @@ func icSession(id string) map[string]string {
 
 // ---------------------------------------------------------------- hooks
 
+// hereHelp is told to Claude once per session, with its first prompt.
+const hereHelp = `[code-tree] The developer watches this conversation as a tree: each prompt is a card.
+Mark what only you know on the card for this turn:
+- when you stop because you need the developer's answer or choice, run ` + "`ct here ask \"<the question>\"`" + ` first
+- when a decision is made that later work must follow, run ` + "`ct here decide \"<the decision>\"`" + `
+` + "`ct here tree`" + ` prints the whole tree if you need to see where you are.`
+
 // cmdHook is Claude Code's entry: "prompt" marks the session busy, "stop"
-// starts a worker for the finished turn. Both return at once.
+// starts a worker for the finished turn, "end" clears the busy mark. All
+// return at once.
 func cmdHook(a *Args) {
 	if os.Getenv("CT_SKIP") == "1" || len(a.Pos) == 0 {
 		return
@@ -831,18 +787,29 @@ func cmdHook(a *Args) {
 		Reason         string `json:"reason"`
 	}
 	data, _ := io.ReadAll(os.Stdin)
-	if json.Unmarshal(data, &in) != nil || in.SessionID == "" {
+	if json.Unmarshal(data, &in) != nil || in.SessionID == "" || filepath.Base(in.SessionID) != in.SessionID {
 		return
 	}
 	switch a.Pos[0] {
 	case "prompt":
-		updateConvo(in.SessionID, func(st convoState) { st["busy"], st["cwd"] = now(), in.Cwd })
+		told := false
+		updateConvo(in.SessionID, func(st convoState) {
+			st["busy"], st["cwd"] = now(), in.Cwd
+			if in.TranscriptPath != "" {
+				st["transcript"] = in.TranscriptPath
+			}
+			told = st["told"] != ""
+			st["told"] = "1"
+		})
+		if !told {
+			fmt.Println(hereHelp) // a UserPromptSubmit hook's output reaches Claude with the prompt
+		}
 	case "end":
 		updateConvo(in.SessionID, func(st convoState) { delete(st, "busy") })
 		closeTab(in.SessionID, in.Reason)
 	case "stop":
-		// the turn just ended: every turn in the transcript so far is complete
-		complete := strconv.Itoa(len(readTurns(in.TranscriptPath)))
+		// the turn just ended: every prompt in the transcript so far is finished
+		complete := strconv.Itoa(len(readPrompts(in.TranscriptPath)))
 		updateConvo(in.SessionID, func(st convoState) {
 			delete(st, "busy")
 			st["complete"] = complete
@@ -919,25 +886,42 @@ func cmdInstall(a *Args) {
 	if err := os.Rename(path+".tmp", path); err != nil {
 		die("%v", err)
 	}
-	fmt.Printf("added ct hooks to %s (backup: %s)\nNew turns in every Claude session now build their package's tree.\n", path, backup)
+	fmt.Printf("added ct hooks to %s (backup: %s)\nEvery Claude session now keeps its conversation tree.\n", path, backup)
 }
 
 // cmdSessions lists sessions with a tree, newest first.
 func cmdSessions(a *Args) {
+	for _, s := range listSessions("") {
+		fmt.Printf("%s  %-16s %s  %3d prompts  %s\n", short(s.id), s.agent, s.updated, s.prompts, filepath.Base(s.repo))
+	}
+}
+
+type sessionInfo struct {
+	id, agent, updated, repo string
+	prompts, waiting         int
+}
+
+// listSessions lists sessions with a tree, newest first; only this repo's when repo is set.
+func listSessions(repo string) []sessionInfo {
 	entries, _ := os.ReadDir(filepath.Join(convoHome(), "sessions"))
-	type row struct{ id, updated, agent, where string }
-	var rows []row
+	var out []sessionInfo
 	for _, e := range entries {
 		st := readConvo(e.Name())
-		if st["turns"] == "" {
+		if st["current"] == "" || (repo != "" && st["repo"] != repo) {
 			continue
 		}
-		rows = append(rows, row{e.Name(), st["updated"], st["agent"], pkgName(st["repo"], st["package"])})
+		s := sessionInfo{id: e.Name(), agent: st["agent"], updated: st["updated"], repo: st["repo"]}
+		g := load(filepath.Join(sessionDir(e.Name()), treeDir))
+		s.prompts = len(g.IDs)
+		for _, n := range g.Nodes {
+			if n.Status == "needs-you" {
+				s.waiting++
+			}
+		}
+		out = append(out, s)
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].updated > rows[j].updated })
-	for _, r := range rows {
-		fmt.Printf("%s  %-16s %s  %s\n", short(r.id), r.agent, r.updated, r.where)
-	}
+	sort.Slice(out, func(i, j int) bool { return out[i].updated > out[j].updated })
+	return out
 }
 
 // closeTab closes the herdr tab of a Claude session that just exited, so its
@@ -1000,164 +984,14 @@ func closeTab(session, reason string) {
 	_ = cmd.Start()
 }
 
-// codeExt are the files that say which package a turn worked in.
-var codeExt = map[string]bool{
-	".go": true, ".zig": true, ".rs": true, ".c": true, ".h": true, ".cc": true, ".cpp": true, ".hpp": true,
-	".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".mjs": true, ".py": true, ".rb": true, ".java": true,
-	".kt": true, ".swift": true, ".ml": true, ".mli": true, ".hs": true, ".ex": true, ".exs": true, ".lua": true,
-	".odin": true, ".cs": true, ".scala": true, ".php": true, ".sh": true, ".gd": true, ".sql": true,
-}
-
-// cmdRecheck re-judges every box marked "waiting for you" in every tree with
-// the strict rule, and settles the ones that were only offers or are answered.
-func cmdRecheck(a *Args) {
-	trees, _ := filepath.Glob(filepath.Join(convoHome(), "repos", "*", "*", treeDir))
-	settled, kept := 0, 0
-	for _, tree := range trees {
-		g := load(tree)
-		var fixed []*Node // trees saved before settling was consistent
-		settle(g, func(n *Node) { fixed = append(fixed, n) })
-		if len(fixed) > 0 {
-			g.mutate(fixed...)
-			g = load(tree)
-		}
-		var waiting []string
-		var b strings.Builder
-		b.WriteString(`Each item below is a thread from a developer's conversation with a coding agent that is
-marked "waiting for the developer". Decide for each whether that is really true.
-
-keep: the agent stopped because it cannot go on without the developer: it asked them to choose
-  between options, to approve something it will not do alone (push, delete, publish, spend), or
-  for information only they have.
-settled: the work reached an outcome and the agent only offered optional next steps ("want me
-  to...?", "say if...", "next I could...", "let me know", invitations to test), or the question
-  was already answered or overtaken later in the conversation.
-
-`)
-		for _, i := range g.IDs {
-			n := g.Nodes[i]
-			if n.Status != "needs-you" {
-				continue
-			}
-			waiting = append(waiting, i)
-			fmt.Fprintf(&b, "id: %s\ntitle: %s\nsummary: %s\nrecent history:\n", i, n.Title, n.Outcome)
-			var logs []string
-			for _, l := range strings.Split(n.Body, "\n") {
-				if m := logLine.FindStringSubmatch(l); m != nil {
-					logs = append(logs, "  "+m[2])
-				}
-			}
-			if len(logs) > 3 {
-				logs = logs[len(logs)-3:]
-			}
-			b.WriteString(strings.Join(logs, "\n") + "\n\n")
-		}
-		if len(waiting) == 0 {
-			continue
-		}
-		// what happened afterwards tells whether a question was overtaken
-		b.WriteString("Everything discussed in this code folder, oldest first (later threads may have answered or overtaken an item):\n")
-		all := append([]string{}, g.IDs...)
-		sort.Slice(all, func(x, y int) bool { return g.Nodes[all[x]].Updated < g.Nodes[all[y]].Updated })
-		for _, i := range all {
-			n := g.Nodes[i]
-			fmt.Fprintf(&b, "- %s [%s, last touched %s]: %s\n", n.Title, n.Status, n.Updated, n.Outcome)
-		}
-		if said := recentPrompts(filepath.Dir(tree), 25); said != "" {
-			b.WriteString("\nWhat the developer said most recently in this repo, oldest first:\n" + said)
-		}
-		b.WriteString("\nReply with one line per item and nothing else: <id>: keep  or  <id>: settled\n")
-		out, err := askModel("sonnet", b.String(), filepath.Dir(tree)) // rare and judgment-heavy: a stronger model
-		if os.Getenv("CT_DEBUG") != "" {
-			fmt.Fprintf(os.Stderr, "--- %s\n%s\n", tree, out)
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", tree, err)
-			continue
-		}
-		verdict := map[string]string{}
-		for _, line := range strings.Split(out, "\n") {
-			if id, v, ok := strings.Cut(line, ":"); ok {
-				id = strings.TrimLeft(strings.TrimSpace(id), "-*•+ \t") // "- id", "* id", "1. id"
-				if k := strings.Index(id, ". "); k > 0 && strings.Trim(id[:k], "0123456789") == "" {
-					id = id[k+2:]
-				}
-				verdict[strings.Trim(strings.TrimSpace(id), "`*_ ")] = strings.ToLower(strings.Trim(strings.TrimSpace(v), "`*_ "))
-			}
-		}
-		release := lockTree(tree) // the model call took a while: apply to what is on disk now
-		g = load(tree)
-		var changed []*Node
-		for _, i := range waiting {
-			n := g.Nodes[i]
-			if n == nil || n.Status != "needs-you" {
-				continue // changed meanwhile
-			}
-			if strings.HasPrefix(verdict[i], "settled") {
-				appendLog(n, "settled on recheck: it was not really waiting on you (it said: "+n.Outcome+")", "ct recheck")
-				n.Status, n.Outcome = "ready", "Settled on recheck."
-				changed = append(changed, n)
-				settled++
-				fmt.Printf("settled  %s\n", n.Title)
-			} else {
-				kept++
-				fmt.Printf("waiting  %s\n", n.Title)
-			}
-		}
-		if len(changed) > 0 {
-			settle(g, func(n *Node) {
-				if !slices.Contains(changed, n) {
-					changed = append(changed, n)
-				}
-			})
-			g.mutate(changed...)
-		}
-		release()
-	}
-	fmt.Printf("\n%d settled, %d still waiting for you\n", settled, kept)
-}
-
-// recentPrompts is what the developer said lately in the repo a package tree
-// belongs to, across its sessions: enough to tell an answered question.
-func recentPrompts(pkgDir string, n int) string {
-	data, err := os.ReadFile(filepath.Join(pkgDir, "pkg"))
-	if err != nil {
-		return ""
-	}
-	root := ""
-	for _, l := range strings.Split(string(data), "\n") {
-		if k, v, ok := strings.Cut(l, " "); ok && k == "repo" {
-			root = v
-		}
-	}
-	entries, _ := os.ReadDir(filepath.Join(convoHome(), "sessions"))
-	var sts []convoState
-	for _, e := range entries {
-		if st := readConvo(e.Name()); st["repo"] == root && st["transcript"] != "" {
-			sts = append(sts, st)
-		}
-	}
-	sort.Slice(sts, func(i, j int) bool { return sts[i]["updated"] < sts[j]["updated"] }) // oldest session first, so the newest messages are last
-	var prompts []string
-	for _, st := range sts {
-		for _, t := range readTurns(st["transcript"]) {
-			prompts = append(prompts, "- "+clip(oneLine(t.prompt), 220, false))
-		}
-	}
-	if len(prompts) > n {
-		prompts = prompts[len(prompts)-n:]
-	}
-	return strings.Join(prompts, "\n") + "\n"
-}
-
-// helperEnv is the environment for a helper `claude -p` (placing turns, node
-// chats): it must not build a conversation tree of its own, join intercom, or
-// look like the agent of the herdr pane it was started from.
+// helperEnv is the environment for a helper `claude -p` (labels, node chats):
+// it must not build a conversation tree of its own, join intercom, or look
+// like the agent of the herdr pane it was started from.
 func helperEnv(extra ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "HERDR_") || k == "IC_ID" || k == "CLAUDECODE" {
+		if strings.HasPrefix(k, "HERDR_") || k == "IC_ID" || k == "CLAUDECODE" || k == "CLAUDE_CODE_SESSION_ID" {
 			continue
 		}
 		env = append(env, kv)

@@ -134,6 +134,27 @@ Without `ic` installed, ct works as before and only talking is off.
 go install github.com/Andree37/intercom/cmd/ic@latest && ic install claude
 ```
 
+## Your conversation as a tree: `ct see`
+
+`ct install claude` adds three Claude Code hooks. From then on every Claude session keeps a tree of
+the conversation, built from facts rather than guesses:
+
+- **Every prompt you send is a node.** Its parent is the prompt it follows in Claude's transcript, so a
+  conversation that just goes on stays one column, and a rewind or an edited message makes a branch.
+- **You branch on purpose** from the pane: `+` on any prompt sends a new idea that lands under it, and
+  `g` goes back to a prompt and continues from there.
+- **Claude marks what only it knows.** It is told once per session to run `ct here ask "..."` when it
+  stops for your answer and `ct here decide "..."` for a decision later work must follow. Your next
+  prompt answers a question. `ct here tree` prints the tree, so Claude can read it too.
+- **A small model only writes labels**: a short title and a one-line answer per prompt. It never
+  decides where anything goes, so a bad label is visible and harmless.
+
+`ct see` (or `prefix+t` with the herdr-ct plugin) shows the tree of the Claude in your herdr tab as an
+indented list. Each row shows what you asked and what Claude answered; the selected prompt's words,
+question, decisions and edited files are shown below. Enter reads all of it; `f` shows only what waits
+for you, has decisions or edited files; `/` searches. It is plain text under
+`~/.local/state/code-tree/sessions/<id>/`, never in your repo.
+
 ## Keeping up with the code
 
 The tree never touches your code repo: no hooks, no commit trailers, no files in it. It only reads git

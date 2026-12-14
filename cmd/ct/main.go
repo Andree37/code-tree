@@ -166,12 +166,12 @@ func init() {
 		{"chat", "ID [MESSAGE]", "talk to the chat agent about a node (no message: print the chat)", []flagSpec{fBy}, cmdChat},
 		{"talk", "ID TEXT", "message the agent on a node (its owner, else the agent in this herdr tab) via intercom", []flagSpec{{"to", "", true, "recipient: intercom name, tab, pane:<id>"}, fBy}, cmdTalk},
 		{"work", "ID", "ask the agent in this tab (or --to) to work on a node now", []flagSpec{{"to", "", true, "recipient: intercom name, tab, pane:<id>"}, fBy}, cmdWork},
-		{"see", "", "the conversation graph of the package Claude is working in (follows the Claude in this herdr tab)", []flagSpec{{"session", "", true, "follow this session (id, prefix or intercom name)"}}, cmdSee},
+		{"see", "", "the conversation tree of the Claude in this herdr tab: every prompt is a card", []flagSpec{{"session", "", true, "follow this session (id, prefix or intercom name)"}}, cmdSee},
 		{"sessions", "", "Claude sessions with a conversation tree", nil, cmdSessions},
-		{"recheck", "", "re-judge every box waiting for you; settle the ones that were only offers", nil, cmdRecheck},
+		{"here", "ask QUESTION | decide TEXT | done | tree", "for Claude: mark this turn's card (a question for you, a decision), or print the tree", []flagSpec{{"session", "", true, "session id (default: the Claude session this runs in)"}}, cmdHere},
 		{"install", "claude", "add ct's hooks to ~/.claude/settings.json so sessions build their trees", nil, cmdInstall},
 		{"hook", "EVENT", "Claude Code hook entry (prompt, stop, end)", nil, cmdHook},
-		{"turn", "", "place a session's new turns in its package trees (run by the stop hook)", []flagSpec{
+		{"turn", "", "add a session's finished prompts to its tree (run by the stop hook)", []flagSpec{
 			{"session", "", true, "session id"}, {"transcript", "", true, "transcript path"}, {"cwd", "", true, "session folder"}}, cmdTurn},
 		{"run", "ID", "start a new agent on an open node in its own herdr tab", []flagSpec{{"agent", "", true, "agent command (default claude)"}, fForce, fBy}, cmdRun},
 		{"watch", "", "live view of the tree for a pane beside your agent (single-key actions)", nil, cmdWatch},

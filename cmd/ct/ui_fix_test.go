@@ -82,21 +82,6 @@ func TestWatchDrawsNoAgentEscapes(t *testing.T) {
 	}
 }
 
-// ct see: tiny panes and the folder list never panic.
-func TestSeeTinyPaneWithPicker(t *testing.T) {
-	dir := newTree(t)
-	t.Setenv("CT_HOME", filepath.Join(dir, ".cthome"))
-	s := &seer{tree: filepath.Join(dir, treeDir), st: convoState{}, results: make(chan string, 4)}
-	s.g = load(s.tree)
-	for h := 1; h <= 9; h++ {
-		s.h, s.w = h, 60
-		s.pickOn, s.pickRows, s.pickSel = true, nil, 0
-		captureStdout(t, func() { s.render() })
-		s.key("\x1b[B")
-		s.key("\r") // enter on an empty list
-	}
-}
-
 // A status message is drawn before the long help line, so a narrow pane shows it.
 func TestSeeMessageNotHiddenByHelp(t *testing.T) {
 	dir := newTree(t)
@@ -142,40 +127,6 @@ func TestUnbracketedPasteIsNotHotkeys(t *testing.T) {
 	}
 }
 
-// The graph pane's tag routes to the right box even when the folder name has "]" or "·".
-func TestPointerHandlesOddFolderNames(t *testing.T) {
-	dir := newTree(t)
-	g := load(filepath.Join(dir, treeDir))
-	id := mustCT(t, dir, nil, "add", "Goal")
-	kid := mustCT(t, dir, nil, "add", "LRU cache", "-b", id)
-	g = load(filepath.Join(dir, treeDir))
-	for _, pkg := range []string{"src", "we]rd", "a · b"} {
-		for _, msg := range []string{
-			"[code-tree · " + pkg + " · " + kid + " · LRU cache]\nwhy?",
-			"[code-tree · " + pkg + " · " + kid + "] Let's go back to the thread",
-		} {
-			if got := pointedAt(msg, g); got != kid {
-				t.Fatalf("pointedAt(%q) = %q, want %q", msg, got, kid)
-			}
-		}
-	}
-}
-
-// The tag's package decides which package's tree a turn lands in.
-func TestTaggedPackageRoutesToItsTree(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("CT_HOME", home)
-	root := filepath.Join(t.TempDir(), "repo")
-	pkgTree(root, "web]app")
-	pkgTree(root, "api")
-	if rel, ok := taggedPackage("[code-tree · web]app · fix-login · Fix login]\nhi", root); !ok || rel != "web]app" {
-		t.Fatalf("taggedPackage = %q %v", rel, ok)
-	}
-	if _, ok := taggedPackage("[code-tree · nowhere · fix-login]", root); ok {
-		t.Fatal("unknown package matched")
-	}
-}
-
 // Inside herdr, ct see follows only its own tab's Claude, even after it ended.
 func TestSeeFollowsOnlyItsOwnTab(t *testing.T) {
 	ic := t.TempDir()
@@ -205,28 +156,6 @@ func TestSeeFollowsOnlyItsOwnTab(t *testing.T) {
 	write("new", "t1", "", "2026-11-27T12:00:00Z") // /clear or a new Claude in this tab
 	if id, ended := s.follow(); id != "new" || ended {
 		t.Fatalf("follow = %q ended=%v, want new", id, ended)
-	}
-}
-
-// x then x again puts back the question the node was waiting on.
-func TestSeeUndoKeepsQuestion(t *testing.T) {
-	dir := newTree(t)
-	t.Setenv("CT_HOME", filepath.Join(dir, ".cthome"))
-	goal := mustCT(t, dir, nil, "add", "Goal")
-	id := mustCT(t, dir, nil, "add", "Pick a DB", "-b", goal)
-	mustCT(t, dir, nil, "ask", id, "Postgres or SQLite?")
-	tree := filepath.Join(dir, treeDir)
-	before := load(tree).Nodes[id].Outcome
-	if load(tree).Nodes[id].Status != "needs-you" {
-		t.Fatal("setup: not needs-you")
-	}
-	s := &seer{tree: tree, sel: id, st: convoState{}, results: make(chan string, 4)}
-	s.toggleWaiting()
-	s.tree, s.sel = tree, id // reload follows the (empty) session; point back
-	s.toggleWaiting()
-	n := load(tree).Nodes[id]
-	if n.Status != "needs-you" || n.Outcome != before {
-		t.Fatalf("after undo: status %q outcome %q, want needs-you %q", n.Status, n.Outcome, before)
 	}
 }
 

@@ -1,9 +1,10 @@
 package main
 
-// `ct see`: the conversation graph of the package Claude is working in, drawn
-// as boxes and lines in a terminal pane. It follows the Claude session in the
-// same herdr tab. Move between nodes with the arrows; `t` talks to Claude about
-// the selected thread and `s` switches Claude to it, both through intercom.
+// `ct see`: the conversation tree of the Claude session in this herdr tab, as
+// an indented list. Every prompt you sent is a row; a run of prompts that just
+// follow each other stays at one depth, and only a real branch (a rewind, an
+// edit, or + in this pane) indents. The selected prompt's question, answer,
+// files and decisions are shown below the list, and enter shows all of it.
 
 import (
 	"fmt"
@@ -11,56 +12,48 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
 )
-
-const (
-	boxW   = 34 // outer width of a card, its half-block frame included
-	boxH   = 5  // outer height
-	slotW  = boxW + 3
-	layerH = boxH + 3 // three rows between layers: a stem, the rail, then the arrow
-)
-
-type cell struct {
-	r     rune
-	color string
-}
 
 type seer struct {
-	session  string // Claude session id being followed
-	auto     bool   // no --session given: follow whichever Claude is in this tab now
-	st       convoState
-	root     string
-	pkgs     []string
-	pkg      string // package shown
-	pinned   bool   // the human picked a package; stop following
-	ox, oy   int    // scroll position of the graph
-	tree     string
-	g        *Graph
-	head     string
-	sel      string
-	pos      map[string][2]int // node → x, y on the canvas
-	canvas   [][]cell
-	w, h     int
-	msg      string
-	sig      string
-	overlay  []string
-	inputOn  bool
-	prompt   string
-	input    []rune
-	submit   func(string)
-	stty     string
-	results  chan string
-	serve    *exec.Cmd
-	pickOn   bool      // the package list is open
-	pickSel  int       // which package is highlighted in it
-	pickRows []pkgInfo // what the list shows
-	lastSeen string
-	ended    bool // the Claude in this tab has exited
+	session string // Claude session id being followed
+	auto    bool   // no --session given: follow whichever Claude is in this tab now
+	ended   bool   // the Claude in this tab has exited
+	st      convoState
+	tree    string
+	g       *Graph
+	rows    []treeRow
+	sel     string
+	top     int // first list row on screen
+	folded  map[string]bool
+	filter  int    // index into filters
+	search  string // only rows whose text has this (and the prompts they follow)
+	w, h    int
+	msg     string
+	sig     string
+	last    string // the newest prompt seen, to follow Claude to new ones
+
+	overlay    []string // full text of a prompt, or help
+	overlayTop int
+
+	inputOn bool
+	prompt  string
+	input   []rune
+	submit  func(string)
+
+	pickOn   bool
+	pickSel  int
+	pickRows []sessionInfo
+
+	stty    string
+	results chan string
+	serve   *exec.Cmd
 }
+
+var filters = []string{"everything", "waiting for you", "with decisions", "that edited files"}
 
 func cmdSee(a *Args) {
 	id := pickSession(a.Get("session", ""))
@@ -73,7 +66,8 @@ func cmdSee(a *Args) {
 	if err != nil {
 		die("ct see needs a terminal")
 	}
-	s := &seer{session: id, auto: a.Get("session", "") == "", stty: strings.TrimSpace(string(saved)), results: make(chan string, 8)}
+	s := &seer{session: id, auto: a.Get("session", "") == "", stty: strings.TrimSpace(string(saved)),
+		results: make(chan string, 8), folded: map[string]bool{}}
 	stty("-icanon", "-echo", "min", "1")
 	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?2004h") // alternate screen, no cursor, bracketed paste
 	defer func() {
@@ -223,8 +217,8 @@ func (s *seer) signature() string {
 }
 
 // follow is the session the pane should show now. Inside herdr that is this
-// tab's Claude, even after it ended (so t and g never reach another tab's
-// Claude); outside herdr, the session whose tree changed last.
+// tab's Claude, even after it ended (so nothing typed here reaches another
+// tab's Claude); outside herdr, the session whose tree changed last.
 func (s *seer) follow() (id string, ended bool) {
 	if tab := os.Getenv("HERDR_TAB_ID"); tab != "" {
 		id, ended = tabSession(tab)
@@ -240,225 +234,353 @@ func (s *seer) reload() {
 	if s.auto { // after /clear or /resume the tab runs a new session: follow it
 		id, ended := s.follow()
 		if id != "" && id != s.session {
-			s.session, s.head, s.sel, s.lastSeen = id, "", "", ""
+			s.session, s.sel, s.last, s.top = id, "", "", 0
+			s.folded = map[string]bool{}
 		}
 		s.ended = ended
 	}
 	s.sig = s.signature()
 	s.st = readConvo(s.session)
-	s.root = s.st["repo"]
-	if s.root == "" {
-		s.root = repoRoot(s.st["cwd"])
-	}
-	s.pkgs = repoPackages(s.root)
-	if !s.pinned || s.pkg == "" {
-		if p, ok := s.st["package"]; ok {
-			s.pkg = p
-		} else if len(s.pkgs) > 0 {
-			s.pkg = s.pkgs[0]
-		}
-	}
-	s.tree = pkgTree(s.root, s.pkg)
+	s.tree = filepath.Join(sessionDir(s.session), treeDir)
 	s.g = load(s.tree)
 	cleanGraph(s.g) // what agents wrote never reaches the terminal raw
-	heads := s.g.heads()
-	cur := s.st["current"]
-	// follow Claude: show the topic it is in, and select its thread when it moves
-	if !s.pinned && cur != "" && s.g.Nodes[cur] != nil {
-		if hs := s.g.headsOf(cur); len(hs) > 0 {
-			s.head = hs[0]
-		}
-		if cur != s.lastSeen {
-			s.sel, s.lastSeen = cur, cur
+	for _, n := range s.g.Nodes {
+		for k, v := range n.Extra {
+			n.Extra[k] = clean(v)
 		}
 	}
-	if s.g.Nodes[s.head] == nil { // e.g. a subject from the folder shown before
-		s.head = ""
-		if len(heads) > 0 {
-			s.head = heads[len(heads)-1]
-		}
-	}
-	if s.g.Nodes[s.sel] == nil || (s.head != "" && !inSubtree(s.g, s.head, s.sel)) {
-		s.sel = s.head
+	// follow Claude: a new prompt becomes the selection
+	if cur := s.st["current"]; cur != "" && cur != s.last && s.g.Nodes[cur] != nil {
+		s.sel, s.last = cur, cur
 	}
 	s.layout()
 }
 
-func inSubtree(g *Graph, head, id string) bool {
-	return id == head || g.descendants(head)[id]
-}
-
-// ---------------------------------------------------------------- layout and drawing
-
-// layout places the selected topic as a tidy tree: leaves side by side,
-// each parent centred over its children.
+// layout lists the rows the filter and search let through, each with the
+// prompts it follows, so a match never floats without its context.
 func (s *seer) layout() {
-	s.pos = map[string][2]int{}
-	if s.head == "" {
-		s.canvas = nil
-		return
-	}
-	g := s.g
-	next := 0
-	maxDepth := 0
-	var place func(id string, depth int, seen map[string]bool) int
-	place = func(id string, depth int, seen map[string]bool) int {
-		seen[id] = true
-		if depth > maxDepth {
-			maxDepth = depth
-		}
-		var xs []int
-		for _, c := range g.Info[id].Children {
-			if !seen[c] {
-				xs = append(xs, place(c, depth+1, seen))
-			}
-		}
-		x := 0
-		if len(xs) == 0 {
-			x = next * slotW
-			next++
-		} else {
-			x = (xs[0] + xs[len(xs)-1]) / 2
-		}
-		s.pos[id] = [2]int{x, depth * layerH}
-		return x
-	}
-	place(s.head, 0, map[string]bool{})
-	W, H := next*slotW, (maxDepth+1)*layerH
-	s.canvas = make([][]cell, H)
-	for y := range s.canvas {
-		s.canvas[y] = make([]cell, W)
-		for x := range s.canvas[y] {
-			s.canvas[y][x] = cell{r: ' '}
-		}
-	}
-	for id := range s.pos {
-		s.drawBox(id)
-	}
-	for id := range s.pos { // after the boxes: lines join into their borders
-		s.drawEdges(id)
-	}
-}
-
-func (s *seer) put(x, y int, r rune, color string) {
-	if r != 0 && unicode.IsControl(r) {
-		r = ' '
-	}
-	if y >= 0 && y < len(s.canvas) && x >= 0 && x < len(s.canvas[y]) {
-		s.canvas[y][x] = cell{r, color}
-	}
-}
-
-// text writes str from column x. A wide character takes two cells: itself and
-// a 0 placeholder that render skips; zero-width characters are left out.
-func (s *seer) text(x, y int, str, color string) {
-	for _, r := range str {
-		switch runeWidth(r) {
-		case 0:
-		case 2:
-			s.put(x, y, r, color)
-			s.put(x+1, y, 0, color)
-			x += 2
-		default:
-			s.put(x, y, r, color)
-			x++
-		}
-	}
-}
-
-func hot(state string) bool { return state == "needs-you" || state == "ready" }
-
-// drawEdges joins a card to its points: down from the card, along a rounded
-// rail, and an arrow into each point's card.
-func (s *seer) drawEdges(id string) {
-	var kids []string
-	for _, c := range s.g.Info[id].Children {
-		if _, ok := s.pos[c]; ok {
-			kids = append(kids, c)
-		}
-	}
-	if len(kids) == 0 {
-		return
-	}
-	p := s.pos[id]
-	pc, y := p[0]+boxW/2, p[1]+boxH+1 // y: the rail; the stem is the row above it
-	minc, maxc := pc, pc
-	for _, c := range kids {
-		cc := s.pos[c][0] + boxW/2
-		minc, maxc = min(minc, cc), max(maxc, cc)
-	}
-	edgeCol := func(c string) string {
-		if s.g.Info[c].State == "needs-you" {
-			return fg(colEdgeHot)
-		}
-		return fg(colEdge)
-	}
-	rail := fg(colEdge)
-	for _, c := range kids {
-		if s.g.Info[c].State == "needs-you" {
-			rail = fg(colEdgeHot)
-		}
-	}
-	s.put(pc, y-1, '│', rail)
-	for x := minc; x <= maxc; x++ {
-		s.put(x, y, '─', rail)
-	}
-	for _, c := range kids {
-		cc := s.pos[c][0] + boxW/2
-		col := edgeCol(c)
-		s.put(cc, y+1, '▼', col)
-		switch {
-		case minc == maxc:
-			s.put(cc, y, '│', col)
-		case cc == minc:
-			s.put(cc, y, '╭', col)
-		case cc == maxc:
-			s.put(cc, y, '╮', col)
-		default:
-			s.put(cc, y, '┬', col)
-		}
-	}
-	if minc != maxc {
-		j := '┴'
-		switch pc {
-		case minc:
-			j = '╰'
-		case maxc:
-			j = '╯'
-		}
-		for _, c := range kids {
-			if s.pos[c][0]+boxW/2 == pc {
-				j = '┼'
-				if pc == minc {
-					j = '├'
-				} else if pc == maxc {
-					j = '┤'
+	all := treeRows(s.g, s.folded)
+	if s.filter == 0 && s.search == "" {
+		s.rows = all
+	} else {
+		keep := map[string]bool{}
+		for _, r := range all {
+			if s.matches(r.id) {
+				keep[r.id] = true
+				for _, a := range s.g.Info[r.id].Ancestors {
+					keep[a] = true
 				}
 			}
 		}
-		s.put(pc, y, j, rail)
+		s.rows = s.rows[:0]
+		for _, r := range all {
+			if keep[r.id] {
+				s.rows = append(s.rows, r)
+			}
+		}
+	}
+	if s.index(s.sel) < 0 && len(s.rows) > 0 {
+		s.sel = s.rows[len(s.rows)-1].id
 	}
 }
 
-func wrapTitle(t string, width, lines int) []string {
-	var out []string
-	cur := ""
-	for _, word := range strings.Fields(t) {
-		if visible(cur)+visible(word)+1 > width && cur != "" {
-			out = append(out, cur)
-			cur = ""
+func (s *seer) matches(id string) bool {
+	n := s.g.Nodes[id]
+	switch s.filter {
+	case 1:
+		if n.Status != "needs-you" {
+			return false
 		}
-		if cur != "" {
-			cur += " "
+	case 2:
+		if len(n.Decisions) == 0 {
+			return false
 		}
-		cur += word
+	case 3:
+		if len(n.Touches) == 0 {
+			return false
+		}
 	}
-	if cur != "" {
-		out = append(out, cur)
+	if s.search != "" {
+		q := strings.ToLower(s.search)
+		return strings.Contains(strings.ToLower(n.Title+" "+n.Outcome+" "+n.Body), q)
+	}
+	return true
+}
+
+func (s *seer) index(id string) int {
+	for i, r := range s.rows {
+		if r.id == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// ---------------------------------------------------------------- drawing
+
+var (
+	colSel     = rgb{44, 49, 60}
+	colHere    = rgb{229, 192, 74}
+	colWait    = rgb{255, 150, 60}
+	colDone    = rgb{120, 190, 130}
+	colMuted   = rgb{140, 146, 156}
+	colDecided = rgb{150, 180, 255}
+)
+
+// mark is a prompt's state at a glance: where Claude is, waiting for you, settled.
+func (s *seer) mark(n *Node) (string, string) {
+	switch {
+	case n.Status == "needs-you":
+		return "?", fg(colWait) + cBold
+	case n.ID == s.st["current"]:
+		return "●", fg(colHere)
+	case n.Status == "done":
+		return "✓", fg(colDone)
+	}
+	return "·", fg(colMuted)
+}
+
+func (s *seer) render() {
+	if s.g == nil {
+		s.g = &Graph{Nodes: map[string]*Node{}, Info: map[string]*Info{}}
+	}
+	if s.overlay != nil {
+		s.renderOverlay()
+		return
+	}
+	var out []string
+	add := func(line string) { out = append(out, line+cReset) }
+
+	// header: whose tree, how big, what waits, what Claude is doing
+	waiting := 0
+	for _, n := range s.g.Nodes {
+		if n.Status == "needs-you" {
+			waiting++
+		}
+	}
+	state := "Claude is idle"
+	switch {
+	case s.ended:
+		state = "Claude in this tab has ended"
+	case s.st["busy"] != "":
+		state = "Claude is working…"
+	}
+	head := fmt.Sprintf(" %scode-tree%s · %s · %d prompts", cBold, cReset, filepath.Base(s.st["repo"]), len(s.g.IDs))
+	if waiting > 0 {
+		head += fmt.Sprintf(" · %s%d waiting for you%s", fg(colWait), waiting, cReset)
+	}
+	add(padRight(head, state, s.w))
+	view := " showing " + filters[s.filter] + "  (f to change)"
+	if s.search != "" {
+		view += fmt.Sprintf("  matching “%s”  (/ to change)", s.search)
+	}
+	add(cDim + cut(view, s.w))
+
+	detail := s.detailLines()
+	listH := max(1, s.h-len(out)-len(detail)-2)
+	if s.pickOn {
+		for _, l := range s.pickerLines(listH) {
+			add(l)
+		}
+	} else {
+		s.drawList(listH, add)
+	}
+	add(cDim + strings.Repeat("─", s.w))
+	for _, l := range detail {
+		add(l)
+	}
+	if s.inputOn {
+		add(fg(colWait) + cut(" "+s.prompt+" › "+string(s.input)+"▏", s.w))
+	} else {
+		help := "↑↓ move · ←→ fold · enter read · + branch here · g go back here · t ask about it · x settle · d decide · f filter · / search · s sessions · ? help"
+		if s.msg != "" {
+			add(cut(" "+s.msg+cDim+"   "+help, s.w))
+		} else {
+			add(cDim + cut(" "+help, s.w))
+		}
+	}
+	s.flush(out)
+}
+
+func (s *seer) drawList(listH int, add func(string)) {
+	if len(s.rows) == 0 {
+		msg := " Nothing yet: every prompt you send Claude in this tab becomes a row here."
+		if s.filter != 0 || s.search != "" {
+			msg = " Nothing matches. f changes the filter, / clears the search."
+		}
+		add(cDim + cut(msg, s.w))
+		for i := 1; i < listH; i++ {
+			add("")
+		}
+		return
+	}
+	i := s.index(s.sel)
+	if i < s.top {
+		s.top = i
+	}
+	if i >= s.top+listH {
+		s.top = i - listH + 1
+	}
+	s.top = max(0, min(s.top, len(s.rows)-listH))
+	for k := 0; k < listH; k++ {
+		if s.top+k >= len(s.rows) {
+			add("")
+			continue
+		}
+		add(s.rowLine(s.rows[s.top+k]))
+	}
+}
+
+// rowLine: tree drawing, state mark, title, then what Claude answered, dimmed;
+// counts on the right: files edited, decisions.
+func (s *seer) rowLine(r treeRow) string {
+	n := s.g.Nodes[r.id]
+	selected := r.id == s.sel
+	base := ""
+	if selected {
+		base = bg(colSel)
+	}
+	mark, markCol := s.mark(n)
+	fold := " "
+	if s.folded[r.id] {
+		fold = "▸"
+	}
+	var right []string
+	if len(n.Touches) > 0 {
+		right = append(right, fmt.Sprintf("✎%d", len(n.Touches)))
+	}
+	if len(n.Decisions) > 0 {
+		right = append(right, fmt.Sprintf("D%d", len(n.Decisions)))
+	}
+	rightText := strings.Join(right, " ")
+	left := " " + r.prefix
+	titleW := s.w - visible(left) - 4 - visible(rightText) - 2
+	title := cut(n.Title, max(8, min(titleW, 60)))
+	rest := titleW - visible(title) - 3
+	answer := ""
+	if n.Status == "needs-you" && n.Extra["question"] != "" {
+		answer = "asks: " + n.Extra["question"]
+	} else if n.Outcome != "" {
+		answer = n.Outcome
+	}
+	if rest > 8 && answer != "" {
+		answer = "  " + cut(answer, rest)
+	} else {
+		answer = ""
+	}
+	titleStyle := ""
+	if selected {
+		titleStyle = cBold
+	}
+	if n.Status == "needs-you" {
+		titleStyle += fg(colWait)
+	}
+	line := base + fg(colMuted) + left + cReset + base + fold + markCol + mark + cReset + base + " " + titleStyle + title + cReset + base + fg(colMuted) + answer
+	pad := s.w - visible(left) - 2 - 1 - visible(title) - visible(answer) - visible(rightText) - 1
+	if pad < 1 {
+		pad = 1
+	}
+	rightCol := fg(colMuted)
+	if len(n.Decisions) > 0 {
+		rightCol = fg(colDecided)
+	}
+	return line + base + strings.Repeat(" ", pad) + rightCol + rightText + base + " "
+}
+
+// detailLines is what the selected prompt was, below the list: your words,
+// Claude's answer, the question it waits on, decisions and files.
+func (s *seer) detailLines() []string {
+	n := s.g.Nodes[s.sel]
+	const lines = 6
+	var out []string
+	if n == nil || s.pickOn {
+		for len(out) < lines {
+			out = append(out, "")
+		}
+		return out
+	}
+	you, claude := sections(n.Body)
+	w := s.w - 10
+	put := func(label, col, text string, max int) {
+		for k, l := range wrapText(text, w, max) {
+			if k == 0 {
+				out = append(out, fmt.Sprintf(" %s%-7s%s %s", col, label, cReset, l))
+			} else {
+				out = append(out, "         "+l)
+			}
+		}
+	}
+	put("you", cBold, oneLine(you), 2)
+	if n.Status == "needs-you" && n.Extra["question"] != "" {
+		put("asks", fg(colWait)+cBold, n.Extra["question"], 2)
+	} else {
+		ans := n.Outcome
+		if ans == "" {
+			ans = firstSentence(claude)
+		}
+		put("claude", fg(colHere), ans, 2)
+	}
+	if len(n.Decisions) > 0 {
+		put("decided", fg(colDecided), strings.Join(n.Decisions, " · "), 1)
+	}
+	if len(n.Touches) > 0 && len(out) < lines {
+		put("edited", fg(colMuted), strings.Join(n.Touches, ", "), 1)
 	}
 	if len(out) > lines {
 		out = out[:lines]
-		out[lines-1] = cut(out[lines-1]+" …", width)
+	}
+	for len(out) < lines {
+		out = append(out, "")
+	}
+	return out
+}
+
+// sections splits a prompt node's body into what you said and what Claude said.
+func sections(body string) (you, claude string) {
+	part := ""
+	var y, c []string
+	for _, l := range strings.Split(body, "\n") {
+		switch strings.TrimSpace(l) {
+		case "## You":
+			part = "you"
+			continue
+		case "## Claude":
+			part = "claude"
+			continue
+		case "## Log":
+			part = ""
+			continue
+		}
+		switch part {
+		case "you":
+			y = append(y, l)
+		case "claude":
+			c = append(c, l)
+		}
+	}
+	return strings.TrimSpace(strings.Join(y, "\n")), strings.TrimSpace(strings.Join(c, "\n"))
+}
+
+// wrapText breaks text into lines of at most width columns, at most max lines.
+func wrapText(t string, width, max int) []string {
+	var out []string
+	for _, para := range strings.Split(t, "\n") {
+		cur := ""
+		for _, word := range strings.Fields(para) {
+			if cur != "" && visible(cur)+1+visible(word) > width {
+				out = append(out, cur)
+				cur = ""
+			}
+			if cur != "" {
+				cur += " "
+			}
+			cur += word
+		}
+		out = append(out, cur)
+	}
+	if max > 0 && len(out) > max {
+		out = out[:max]
+		out[max-1] = cut(out[max-1]+" …", width)
 	}
 	for i := range out {
 		out[i] = cut(out[i], width)
@@ -466,232 +588,75 @@ func wrapTitle(t string, width, lines int) []string {
 	return out
 }
 
-// drawBox draws one card: a filled block whose half-cell frame takes the
-// card's own colour, yellow for the card Claude is on, white for the one you
-// picked. Inside: a dot when Claude is here, the title, "+" to branch off it,
-// and its badges.
-func (s *seer) drawBox(id string) {
-	n, f := s.g.Nodes[id], s.g.Info[id]
-	p := s.pos[id]
-	x, y := p[0], p[1]
-	st := styleFor(f)
-	here := id == s.st["current"]
-	frame := st.fill
-	switch {
-	case id == s.sel:
-		frame = colSelected
-	case here:
-		frame = colGlow
-	}
-	fill := bg(st.fill)
-	fr := fg(frame)
-	right, bottom := x+boxW-1, y+boxH-1
-	s.put(x, y, '▗', fr)
-	s.put(right, y, '▖', fr)
-	s.put(x, bottom, '▝', fr)
-	s.put(right, bottom, '▘', fr)
-	for i := x + 1; i < right; i++ {
-		s.put(i, y, '▄', fr)
-		s.put(i, bottom, '▀', fr)
-	}
-	inner := boxW - 2
-	for j := y + 1; j < bottom; j++ {
-		s.put(x, j, '▐', fr) // the half next to the fill is the frame, the outer half stays clear
-		s.put(right, j, '▌', fr)
-		s.text(x+1, j, strings.Repeat(" ", inner), fill)
-	}
-
-	text := fill + fg(st.text)
-	if st.bold || id == s.sel {
-		text += cBold
-	}
-	if here {
-		s.text(x+2, y+1, "●", fill+fg(colGlow))
-	}
-	s.text(right-3, y+1, " + ", bg(st.chip)+fg(st.text))
-	lines := wrapTitle(n.Title, inner-6, 2) // room for the dot on the left and + on the right
-	for k, line := range lines {
-		pad := (inner - visible(line)) / 2
-		s.text(x+1+pad, y+1+k, line, text)
-	}
-
-	cx := x + 2
-	for _, c := range s.badges(id).chips(st) {
-		if cx+visible(c[0]) > right-1 {
-			break
-		}
-		s.text(cx, y+3, c[0], c[1])
-		cx += visible(c[0]) + 1
-	}
-	if word := cardWord(f); word != "" && cx+visible(word) < right-1 {
-		s.text(right-1-visible(word), y+3, word, fill+fg(colMuted))
-	}
-}
-
-// cardWord is the short state shown in a card's corner, for states the colour
-// alone does not say well.
-func cardWord(f *Info) string {
-	switch {
-	case f.Kind == "head":
-		return "subject"
-	case f.State == "needs-you":
-		return "for you"
-	case f.State == "proposed":
-		return "proposed"
-	case f.State == "stale":
-		return "stale"
-	case f.State == "dropped":
-		return "dropped"
-	}
-	return ""
-}
-
-func (s *seer) render() {
-	var out []string
-	add := func(color, plain string) { out = append(out, color+cut(plain, s.w)+cReset) }
-
-	s.layout() // the selection is drawn into the boxes, so redraw on every key
-
-	state := "Claude is idle"
-	if s.st["busy"] != "" {
-		state = "Claude is working…"
-	}
-	if s.ended {
-		state = "Claude in this tab has ended"
-	}
-	head := fmt.Sprintf(" What you and Claude discussed in %s/", pkgName(s.root, s.pkg))
-	if heads := s.g.heads(); len(heads) > 1 {
-		for i, h := range heads {
-			if h == s.head {
-				head += fmt.Sprintf("   subject %d of %d (o: next)", i+1, len(heads))
-			}
-		}
-	}
-	right := state
-	pad := s.w - visible(head) - visible(right) - 1
+func padRight(left, right string, w int) string {
+	pad := w - visible(stripSGR(left)) - visible(right) - 1
 	if pad < 1 {
-		pad = 1
+		return cut(left, w)
 	}
-	add(cBold, head+strings.Repeat(" ", pad)+right)
-	if visible(stripSGR(legend())) <= s.w {
-		out = append(out, legend()+cReset)
-	} else {
-		add(cDim, strings.Repeat("─", s.w))
-	}
+	return left + strings.Repeat(" ", pad) + cDim + right
+}
 
-	if s.overlay != nil {
-		for _, l := range s.overlay {
-			if len(out) < s.h-1 {
-				add("", " "+l)
-			}
+// full is everything about one prompt, for the enter overlay.
+func (s *seer) full(id string) []string {
+	n := s.g.Nodes[id]
+	you, claude := sections(n.Body)
+	w := s.w - 4
+	var out []string
+	out = append(out, cBold+n.Title+cReset+cDim+"   "+n.ID+" · "+n.Created)
+	if n.Status == "needs-you" && n.Extra["question"] != "" {
+		out = append(out, "", fg(colWait)+cBold+"Waiting for you:"+cReset)
+		for _, l := range wrapText(n.Extra["question"], w, 0) {
+			out = append(out, "  "+l)
 		}
-		s.flush(out)
-		return
 	}
+	out = append(out, "", cBold+"You said:"+cReset)
+	for _, l := range wrapText(you, w, 0) {
+		out = append(out, "  "+l)
+	}
+	out = append(out, "", fg(colHere)+cBold+"Claude:"+cReset)
+	for _, l := range wrapText(claude, w, 0) {
+		out = append(out, "  "+l)
+	}
+	if len(n.Decisions) > 0 {
+		out = append(out, "", fg(colDecided)+cBold+"Decided:"+cReset)
+		for _, d := range n.Decisions {
+			out = append(out, "  - "+d)
+		}
+	}
+	if len(n.Touches) > 0 {
+		out = append(out, "", cBold+"Edited:"+cReset)
+		for _, f := range n.Touches {
+			out = append(out, "  "+f)
+		}
+	}
+	var hist []string
+	for _, l := range strings.Split(n.Body, "\n") {
+		if m := logLine.FindStringSubmatch(l); m != nil {
+			hist = append(hist, "  "+m[2])
+		}
+	}
+	if len(hist) > 0 {
+		out = append(out, "", cBold+"History:"+cReset)
+		out = append(out, hist...)
+	}
+	return out
+}
 
-	graphH := max(0, s.h-len(out)-6) // a tiny pane shows no graph rather than crash
-	graphW := s.w
-	var panel []string
-	if s.pickOn { // the package list takes the left side; the graph keeps the rest
-		pw := min(40, max(28, s.w/3))
-		graphW = s.w - pw - 1
-		panel = s.pickerLines(pw, graphH)
+func (s *seer) renderOverlay() {
+	body := max(1, s.h-1)
+	s.overlayTop = max(0, min(s.overlayTop, len(s.overlay)-body))
+	var out []string
+	for i := s.overlayTop; i < len(s.overlay) && len(out) < body; i++ {
+		out = append(out, " "+cut(s.overlay[i], s.w-1)+cReset)
 	}
-	var rows []string
-	if s.canvas == nil {
-		rows = append(rows, cDim+cut(" Nothing here yet. The tree grows as you and Claude talk about this package.", graphW)+cReset)
-	} else {
-		// scroll only as far as needed to keep the picked box in view
-		sp := s.pos[s.sel]
-		W, H := len(s.canvas[0]), len(s.canvas)
-		if W > graphW {
-			if sp[0]-1 < s.ox {
-				s.ox = sp[0] - 1
-			} else if sp[0]+boxW+1 > s.ox+graphW {
-				s.ox = sp[0] + boxW + 1 - graphW
-			}
-			s.ox = min(max(0, s.ox), W-graphW)
-		} else {
-			s.ox = -(graphW - W) / 2
-		}
-		if H > graphH {
-			if sp[1] < s.oy {
-				s.oy = sp[1]
-			} else if sp[1]+boxH > s.oy+graphH {
-				s.oy = sp[1] + boxH - graphH
-			}
-			s.oy = min(max(0, s.oy), H-graphH)
-		} else {
-			s.oy = 0
-		}
-		ox, oy := s.ox, s.oy
-		for row := 0; row < graphH; row++ {
-			y := oy + row
-			var b strings.Builder
-			last := ""
-			for col := 0; col < graphW; col++ {
-				x := ox + col
-				c := cell{r: ' '}
-				if y >= 0 && y < H && x >= 0 && x < W {
-					c = s.canvas[y][x]
-				}
-				if c.color != last {
-					b.WriteString(cReset + c.color)
-					last = c.color
-				}
-				switch {
-				case c.r == 0 && col > 0: // right half of the wide character just written
-				case c.r == 0, runeWidth(c.r) == 2 && col == graphW-1: // half of it is off screen
-					b.WriteByte(' ')
-				default:
-					b.WriteRune(c.r)
-				}
-			}
-			rows = append(rows, b.String()+cReset)
-		}
-	}
-	for len(rows) < graphH {
-		rows = append(rows, "")
-	}
-	for i := 0; i < graphH; i++ {
-		if panel != nil {
-			out = append(out, panel[i]+cDim+"│"+cReset+rows[i])
-		} else {
-			out = append(out, rows[i])
-		}
-	}
-	for len(out) < s.h-5 {
+	for len(out) < body {
 		out = append(out, "")
 	}
-	add(cDim, strings.Repeat("─", s.w))
-	if n := s.g.Nodes[s.sel]; n != nil {
-		f := s.g.Info[s.sel]
-		add(cBold, " "+n.Title+cReset+cDim+"  "+plainMeaning(f))
-		lines := wrapTitle(n.Outcome, s.w-2, 2) // two lines, so a question's options stay visible
-		for len(lines) < 2 {
-			lines = append(lines, "")
-		}
-		color := ""
-		if f.State == "needs-you" {
-			color = cOrange
-		}
-		add(color, " "+lines[0])
-		add(color, " "+lines[1])
-	} else {
-		add("", "")
-		add("", "")
-		add("", "")
+	more := ""
+	if len(s.overlay) > body {
+		more = fmt.Sprintf("  %d–%d of %d · ↑↓ / space to scroll", s.overlayTop+1, min(len(s.overlay), s.overlayTop+body), len(s.overlay))
 	}
-	if s.inputOn {
-		add(cOrange, " "+s.prompt+" › "+string(s.input)+"▏")
-	} else {
-		help := "arrows: pick a card · enter: read it · +: branch a new idea off it · t: ask Claude about it · g: go back to it · p: folders · ?: help · q: close"
-		if s.msg != "" { // the message first: the help line is wider than most panes
-			add("", " "+s.msg+cDim+"   "+help)
-		} else {
-			add(cDim, " "+help)
-		}
-	}
+	out = append(out, cDim+cut(" q / esc closes"+more, s.w)+cReset)
 	s.flush(out)
 }
 
@@ -700,6 +665,42 @@ func (s *seer) flush(lines []string) {
 		lines = lines[:s.h]
 	}
 	fmt.Print("\x1b[H\x1b[2J" + safeLines(lines))
+}
+
+// ---------------------------------------------------------------- sessions picker
+
+func (s *seer) openPicker() {
+	s.pickRows = listSessions(s.st["repo"])
+	s.pickOn, s.pickSel = true, 0
+	for i, r := range s.pickRows {
+		if r.id == s.session {
+			s.pickSel = i
+		}
+	}
+}
+
+func (s *seer) pickerLines(h int) []string {
+	out := []string{cBold + " Sessions in " + filepath.Base(s.st["repo"]) + cReset + cDim + "   enter: show it · esc: back"}
+	for i, r := range s.pickRows {
+		if len(out) >= h {
+			break
+		}
+		line := fmt.Sprintf(" %-18s %4d prompts  %s", cut(r.agent, 18), r.prompts, r.updated)
+		if r.waiting > 0 {
+			line += fmt.Sprintf("  %s%d waiting for you", fg(colWait), r.waiting)
+		}
+		if r.id == s.session {
+			line += cDim + "  (shown)"
+		}
+		if i == s.pickSel {
+			line = bg(colSel) + cBold + line
+		}
+		out = append(out, cut(line, s.w))
+	}
+	for len(out) < h {
+		out = append(out, "")
+	}
+	return out
 }
 
 // ---------------------------------------------------------------- keys
@@ -713,9 +714,7 @@ func (s *seer) key(k string) bool {
 			s.inputOn, s.msg = false, "cancelled"
 		case k == "\r" || k == "\n":
 			s.inputOn = false
-			if t := strings.TrimSpace(string(s.input)); t != "" {
-				s.submit(t)
-			}
+			s.submit(strings.TrimSpace(string(s.input)))
 		case k == "\x7f" || k == "\b":
 			if len(s.input) > 0 {
 				s.input = s.input[:len(s.input)-1]
@@ -730,12 +729,26 @@ func (s *seer) key(k string) bool {
 		}
 		return true
 	}
-	if k == "q" || k == "\x03" {
+	if k == "\x03" {
 		return false
 	}
 	if s.overlay != nil {
-		s.overlay = nil
+		switch k {
+		case "\x1b[A", "k":
+			s.overlayTop--
+		case "\x1b[B", "j":
+			s.overlayTop++
+		case " ", "\x1b[6~":
+			s.overlayTop += s.h - 2
+		case "\x1b[5~", "b":
+			s.overlayTop -= s.h - 2
+		default:
+			s.overlay = nil
+		}
 		return true
+	}
+	if k == "q" {
+		return false
 	}
 	if s.pickOn {
 		switch k {
@@ -744,171 +757,237 @@ func (s *seer) key(k string) bool {
 		case "\x1b[B", "j":
 			s.pickSel = max(0, min(len(s.pickRows)-1, s.pickSel+1))
 		case "\r", "\n":
-			if s.pickSel >= 0 && s.pickSel < len(s.pickRows) {
-				p := s.pickRows[s.pickSel]
-				// picking Claude's own package means: follow Claude again
-				s.pkg, s.pinned, s.head, s.sel = p.rel, !p.current, "", ""
+			if s.pickSel < len(s.pickRows) {
+				s.session, s.auto, s.sel, s.last, s.top = s.pickRows[s.pickSel].id, false, "", "", 0
+				s.folded = map[string]bool{}
 				s.reload()
-				s.msg = "showing " + p.name
+				s.msg = "showing that session (f follows this tab's Claude again)"
 			}
 			s.pickOn = false
-		case "\x1b", "p":
+		case "\x1b", "s":
 			s.pickOn = false
 		}
 		return true
 	}
-	switch k { // keys about the picked box need one
-	case "\r", "\n", "t", "g", "s", "x", "+", "=":
-		if s.g.Nodes[s.sel] == nil {
-			s.msg = "nothing to pick yet: the map fills in as you and Claude talk"
+	var n *Node
+	if s.g != nil {
+		n = s.g.Nodes[s.sel]
+	}
+	switch k { // keys about the selected prompt need one
+	case "\r", "\n", "+", "=", "g", "t", "x", "d":
+		if n == nil {
+			s.msg = "nothing to pick yet: every prompt you send becomes a row"
 			return true
 		}
 	}
+	i := s.index(s.sel)
 	switch k {
 	case "\x1b":
+		if s.search != "" || s.filter != 0 {
+			s.search, s.filter = "", 0
+			s.layout()
+			return true
+		}
 		return false
 	case "\x1b[A", "k":
-		if ps := s.g.Info[s.sel]; ps != nil && len(ps.Parents) > 0 {
-			s.sel = ps.Parents[0]
+		if i > 0 {
+			s.sel = s.rows[i-1].id
 		}
 	case "\x1b[B", "j":
-		if f := s.g.Info[s.sel]; f != nil && len(f.Children) > 0 {
-			best, bd := "", 1<<30
-			for _, c := range f.Children {
-				if d := abs(s.pos[c][0] - s.pos[s.sel][0]); d < bd {
-					best, bd = c, d
-				}
-			}
-			s.sel = best
+		if i >= 0 && i+1 < len(s.rows) {
+			s.sel = s.rows[i+1].id
+		}
+	case "\x1b[5~":
+		if i >= 0 {
+			s.sel = s.rows[max(0, i-(s.h-12))].id
+		}
+	case "\x1b[6~":
+		if i >= 0 {
+			s.sel = s.rows[min(len(s.rows)-1, i+(s.h-12))].id
+		}
+	case "\x1b[H", "<":
+		if len(s.rows) > 0 {
+			s.sel = s.rows[0].id
+		}
+	case "\x1b[F", ">":
+		if len(s.rows) > 0 {
+			s.sel = s.rows[len(s.rows)-1].id
 		}
 	case "\x1b[D", "h":
-		s.sideways(-1)
+		s.foldOrUp()
 	case "\x1b[C", "l":
-		s.sideways(1)
+		if s.folded[s.sel] {
+			delete(s.folded, s.sel)
+			s.layout()
+		} else if i >= 0 && i+1 < len(s.rows) {
+			s.sel = s.rows[i+1].id
+		}
 	case "\r", "\n":
-		s.details()
-	case "t":
-		id, title := s.sel, s.g.Nodes[s.sel].Title
-		s.ask("talk to "+s.st["agent"]+" about “"+title+"”", func(t string) {
-			s.send(fmt.Sprintf("[code-tree · %s · %s · %s]\n%s", pkgName(s.root, s.pkg), id, title, t))
-		})
+		s.overlay, s.overlayTop = s.full(s.sel), 0
 	case "+", "=": // = is + without shift
-		parent, title := s.sel, s.g.Nodes[s.sel].Title
-		s.ask("new idea branching off “"+title+"”", func(t string) { s.branch(parent, t) })
-	case "g", "s":
-		n, id := s.g.Nodes[s.sel], s.sel
-		if n.Status == "needs-you" { // Claude is waiting on an answer: ask for it, never hand back its own question
-			s.ask("your answer to: "+n.Outcome, func(t string) {
-				s.send(fmt.Sprintf("[code-tree · %s · %s · %s]\nMy answer to your question (%s): %s", pkgName(s.root, s.pkg), id, n.Title, n.Outcome, t))
-			})
-			break
-		}
-		s.send(fmt.Sprintf("[code-tree · %s · %s] Let's go back to the thread “%s” in %s. Where it stands: %s Pick it up from there.",
-			pkgName(s.root, s.pkg), id, n.Title, pkgName(s.root, s.pkg), n.Outcome))
-	case "o":
-		heads := s.g.heads()
-		for i, h := range heads {
-			if h == s.head {
-				s.head = heads[(i+1)%len(heads)]
-				break
+		s.ask("new idea, branching off “"+n.Title+"”", func(t string) {
+			if t == "" {
+				s.msg = "nothing sent"
+				return
 			}
-		}
-		s.pinned, s.sel = true, s.head
-		s.layout()
-	case "p":
-		s.openPicker()
-	case "f":
-		s.pinned = false
-		s.reload()
-		s.msg = "following " + s.st["agent"] + " again"
+			s.goBack(n, "New idea, branching off this point: "+t)
+		})
+	case "g":
+		s.ask("go back to “"+n.Title+"” and say (enter alone: just pick it up)", func(t string) {
+			if t == "" {
+				t = "Let's go back to this point and pick it up from there. Where it stood: " + n.Outcome
+			}
+			s.goBack(n, t)
+		})
+	case "t":
+		s.ask("ask Claude about “"+n.Title+"”", func(t string) {
+			if t != "" {
+				s.send(fmt.Sprintf("[code-tree · %s · %s]\n%s", n.ID, n.Title, t))
+			}
+		})
 	case "x":
-		s.toggleWaiting()
+		s.toggleSettled()
+	case "d":
+		s.ask("your decision for “"+n.Title+"” (it holds for what follows)", func(t string) {
+			if t != "" {
+				s.change(n.ID, func(m *Node) {
+					m.Decisions = append(m.Decisions, oneLine(t))
+					appendLog(m, "you decided: "+oneLine(t), "human")
+				})
+				s.msg = "decision noted"
+			}
+		})
+	case "f":
+		s.filter = (s.filter + 1) % len(filters)
+		s.layout()
+	case "/":
+		s.ask("search (enter alone clears it)", func(t string) {
+			s.search = t
+			s.layout()
+		})
+	case "s":
+		s.openPicker()
+	case "F":
+		s.auto = true
+		s.reload()
+		s.msg = "following this tab's Claude"
 	case "b":
 		s.browser()
 	case "?":
-		s.overlay = []string{
-			cBold + "What is this?" + cReset,
-			"  A map of what you and Claude have talked about while working in this code folder.",
-			"  It updates by itself after every Claude reply.",
-			"",
-			"  The top card is the SUBJECT. Each card under it is one point you went into.",
-			"  Blue: still open.  Green: settled.  Amber: Claude asked you something there.",
-			"  Yellow frame and ●: what Claude is on now.  White frame: the card you picked.",
-			"  Badges: !n points waiting for you below it, ?n still open, Dn decisions made, k/n points settled.",
-			"",
-			cBold + "Keys" + cReset,
-			"  arrows      pick a box (the thick frame is the one picked)",
-			"  enter       read what happened in that box",
-			"  +           branch a new idea off that card: it appears under it and goes to Claude",
-			"  t           type a message to Claude about that box; it lands in your Claude chat",
-			"  g           ask Claude to go back to that box and continue it",
-			"  x           not really waiting for you? mark it settled (press again to undo)",
-			"",
-			"  o           show the next subject in this folder (if there are several)",
-			"  p           list the code folders you worked in, with their status, and pick one",
-			"  f           follow Claude again after o or p",
-			"  b           open the same map in your web browser",
-			"  q / esc     close",
-			"",
-			"any key closes this",
-		}
+		s.overlay, s.overlayTop = helpText(), 0
 	}
 	return true
 }
 
-func abs(x int) int {
-	if x < 0 {
-		return -x
+// foldOrUp folds the branches under a prompt, or, when there is nothing to
+// fold, goes to the prompt it follows.
+func (s *seer) foldOrUp() {
+	if s.g == nil {
+		return
 	}
-	return x
-}
-
-// sideways moves to the nearest box in that direction, preferring the same row.
-func (s *seer) sideways(dir int) {
-	cur := s.pos[s.sel]
-	best, bd := "", 1<<30
-	for id, p := range s.pos {
-		if id == s.sel {
-			continue
-		}
-		dx := (p[0] - cur[0]) * dir
-		if dx <= 0 {
-			continue
-		}
-		if d := dx + 4*abs(p[1]-cur[1]); d < bd {
-			best, bd = id, d
-		}
+	f := s.g.Info[s.sel]
+	if f == nil {
+		return
 	}
-	if best != "" {
-		s.sel = best
+	if len(f.Children) > 1 && !s.folded[s.sel] {
+		if s.folded == nil {
+			s.folded = map[string]bool{}
+		}
+		s.folded[s.sel] = true
+		s.layout()
+		return
+	}
+	if len(f.Parents) > 0 && s.index(f.Parents[0]) >= 0 {
+		s.sel = f.Parents[0]
 	}
 }
 
-func (s *seer) details() {
-	n, f := s.g.Nodes[s.sel], s.g.Info[s.sel]
-	lines := []string{
-		cBold + n.Title + cReset,
-		plainLabel(f) + " · " + strings.ToLower(f.Kind) + " in " + pkgName(s.root, s.pkg),
+func helpText() []string {
+	return []string{
+		cBold + "code-tree" + cReset,
+		"  Your conversation with the Claude in this tab, as a tree. Every prompt you send is a row.",
+		"  Prompts that just follow each other stay in one column; a branch indents.",
+		"  A branch comes from a rewind or an edit in Claude, or from + / g here.",
 		"",
+		"  ●  where Claude is now      ?  Claude asked you something and is waiting",
+		"  ✓  settled                  ✎3  edited 3 files    D1  one decision",
+		"",
+		"  Below the list: what you said, what Claude answered, and what was decided.",
+		"  A small model only writes the titles. Claude itself marks questions and decisions",
+		"  (it runs `ct here ask` / `ct here decide`); your next prompt answers a question.",
+		"",
+		cBold + "Keys" + cReset,
+		"  ↑ ↓ / j k       move            pgup pgdn < >   jump",
+		"  ← →  / h l      fold a branch / unfold (← on a plain row goes to the one before)",
+		"  enter           read everything about it: your prompt, Claude's whole answer, files, history",
+		"  +               branch: a new idea from this point; your message goes to Claude and lands under it",
+		"  g               go back to this point and continue from there",
+		"  t               ask Claude about it, without moving",
+		"  x               settle it (or open it again); also clears a question that is not really waiting",
+		"  d               record your own decision on it",
+		"  f               show: everything / waiting for you / with decisions / that edited files",
+		"  /               search the text of every prompt and answer",
+		"  s               another session of this repo      F  follow this tab's Claude again",
+		"  b               the same tree in your browser     q  close",
+		"",
+		"any key closes this",
 	}
-	if n.Outcome != "" {
-		lines = append(lines, "Where it stands:")
-		for _, l := range wrapTitle(n.Outcome, s.w-6, 12) {
-			lines = append(lines, "  "+l)
-		}
-		lines = append(lines, "")
-	}
-	lines = append(lines, "History:")
-	for _, l := range strings.Split(n.Body, "\n") {
-		if m := logLine.FindStringSubmatch(l); m != nil {
-			lines = append(lines, "  "+cut(m[2], s.w-4))
-		}
-	}
-	s.overlay = lines
 }
 
 func (s *seer) ask(prompt string, then func(string)) {
 	s.inputOn, s.prompt, s.input, s.submit = true, prompt, nil, then
+}
+
+// goBack makes the next prompt land under n, then sends the message to Claude.
+func (s *seer) goBack(n *Node, text string) {
+	if s.ended {
+		s.msg = "the Claude in this tab has ended: start it again to continue from here"
+		return
+	}
+	updateConvo(s.session, func(st convoState) {
+		st["next-parent"] = n.ID + " " + strconv.FormatInt(time.Now().Unix(), 10)
+	})
+	s.send(fmt.Sprintf("[code-tree · %s · %s]\n%s", n.ID, n.Title, text))
+}
+
+// change edits one prompt's node on disk, under the tree's lock.
+func (s *seer) change(id string, edit func(*Node)) {
+	tree := s.tree
+	if abs, err := filepath.Abs(tree); err == nil {
+		tree = abs // the lock is keyed by the absolute path, as everything else takes it
+	}
+	release := lockTree(tree)
+	g := load(tree)
+	if n := g.Nodes[id]; n != nil {
+		edit(n)
+		g.mutate(n)
+	}
+	release()
+	s.reload()
+}
+
+// toggleSettled: a question that is not really waiting, or a point that is
+// done, is settled; pressing x again opens it again.
+func (s *seer) toggleSettled() {
+	s.change(s.sel, func(n *Node) {
+		switch n.Status {
+		case "needs-you":
+			n.Status = "done"
+			appendLog(n, "you settled it (it was waiting on: "+n.Extra["question"]+")", "human")
+			s.msg = "settled"
+		case "done":
+			n.Status = "open"
+			if q := n.Extra["question"]; q != "" && strings.Contains(n.Body, "you settled it (it was waiting on: ") {
+				n.Status = "needs-you" // undo: the question comes back
+			}
+			appendLog(n, "you opened it again", "human")
+			s.msg = "open again"
+		default:
+			n.Status = "done"
+			appendLog(n, "you settled it", "human")
+			s.msg = "settled"
+		}
+	})
 }
 
 // send hands a message to the followed Claude session through intercom.
@@ -935,7 +1014,7 @@ func (s *seer) send(text string) {
 	}()
 }
 
-// browser serves this package's tree with ct's web graph and opens it.
+// browser serves this session's tree with ct's web graph and opens it.
 func (s *seer) browser() {
 	if s.serve != nil {
 		s.msg = "already open in the browser"
@@ -959,249 +1038,12 @@ func (s *seer) browser() {
 	s.msg = "opened in the browser"
 }
 
-const cWhite = "\x1b[97m"
-
-// plainLabel is a box's state in everyday words.
-func plainLabel(f *Info) string {
-	if f.Kind == "head" && f.State == "done" {
-		return "All settled"
-	}
-	switch f.State {
-	case "needs-you":
-		return "Waiting for you"
-	case "ready":
-		return "Settled"
-	case "done":
-		return "Settled"
-	case "open", "working":
-		return "In progress"
-	case "waiting":
-		var done, all int
-		fmt.Sscanf(f.Label, "Waiting %d/%d", &done, &all)
-		return fmt.Sprintf("%d of %d settled", done, all)
-	}
-	return f.Label
-}
-
-func plainMeaning(f *Info) string {
-	switch f.State {
-	case "needs-you":
-		return "Claude asked you something here and is waiting for your answer."
-	case "ready", "done":
-		return "This was settled."
-	case "waiting":
-		return "Some points under it are still open."
-	}
-	return "Still being discussed."
-}
-
-// ---------------------------------------------------------------- package list
-
-type pkgInfo struct {
-	rel, name                      string
-	subjects, waiting, settled, of int
-	updated                        time.Time
-	current                        bool // Claude is working in it now
-}
-
-// packageRows describes every package of this repo that has a graph.
-func (s *seer) packageRows() []pkgInfo {
-	var rows []pkgInfo
-	for _, rel := range s.pkgs {
-		t := pkgTree(s.root, rel)
-		g := load(t)
-		p := pkgInfo{rel: rel, name: pkgName(s.root, rel), current: rel == s.st["package"]}
-		for _, i := range g.IDs {
-			switch {
-			case g.Info[i].Kind == "head":
-				p.subjects++
-			default:
-				p.of++
-				switch g.Info[i].State {
-				case "needs-you":
-					p.waiting++
-				case "done", "dropped", "ready":
-					p.settled++
-				}
-			}
-		}
-		if info, err := os.Stat(filepath.Join(t, "GRAPH.md")); err == nil {
-			p.updated = info.ModTime()
-		}
-		rows = append(rows, p)
-	}
-	return rows
-}
-
-func (s *seer) openPicker() {
-	s.pkgs = repoPackages(s.root)
-	s.pickRows = s.packageRows()
-	s.pickSel = 0
-	for i, p := range s.pickRows {
-		if p.rel == s.pkg {
-			s.pickSel = i
-		}
-	}
-	s.pickOn = true
-}
-
-func ago(t time.Time) string {
-	if t.IsZero() {
-		return "never"
-	}
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return "just now"
-	case d < time.Hour:
-		return fmt.Sprintf("%d min ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%d h ago", int(d.Hours()))
-	}
-	return fmt.Sprintf("%d days ago", int(d.Hours()/24))
-}
-
-// pickerLines draws the package list, pw wide and h tall.
-func (s *seer) pickerLines(pw, h int) []string {
-	if h <= 0 {
-		return nil
-	}
-	pad := func(color, text string) string {
-		text = cut(text, pw)
-		return color + text + strings.Repeat(" ", max(0, pw-visible(text))) + cReset
-	}
-	var lines []string
-	var selTop int
-	lines = append(lines, pad(cBold, " Code folders"), pad(cDim, " ↑↓ pick · enter open · esc close"), pad("", ""))
-	for i, p := range s.pickRows {
-		if i == s.pickSel {
-			selTop = len(lines)
-		}
-		title := " " + p.name
-		if p.rel == s.pkg {
-			title = "▸" + p.name
-		}
-		color := cBold
-		if i == s.pickSel {
-			color = cRev + cBold
-		}
-		lines = append(lines, pad(color, title))
-		status := fmt.Sprintf("   %d of %d settled", p.settled, p.of)
-		if p.waiting > 0 {
-			lines = append(lines, pad(cOrange, fmt.Sprintf("   %d waiting for you", p.waiting)))
-		}
-		lines = append(lines, pad("", status))
-		extra := fmt.Sprintf("   %d subject(s) · %s", p.subjects, ago(p.updated))
-		lines = append(lines, pad(cDim, extra))
-		if p.current {
-			lines = append(lines, pad(cBlue, "   ● Claude is working here"))
-		}
-		lines = append(lines, pad("", ""))
-	}
-	if len(s.pickRows) == 0 {
-		lines = append(lines, pad(cDim, " No folders yet."))
-	}
-	// keep the highlighted package in view
-	start := 0
-	if selTop+5 > h {
-		start = selTop + 5 - h
-	}
-	lines = lines[min(start, len(lines)):]
-	for len(lines) < h {
-		lines = append(lines, pad("", ""))
-	}
-	return lines[:h]
-}
-
-// toggleWaiting lets the human overrule the model: a box that is not really
-// waiting on them becomes settled, and pressing again puts it back.
-const settledNote = "you marked it settled: it was not waiting on you (it said: "
-
-func (s *seer) toggleWaiting() {
-	tree := s.tree
-	if abs, err := filepath.Abs(tree); err == nil {
-		tree = abs // the lock is keyed by the absolute path, as the CLI takes it
-	}
-	release := lockTree(tree) // a worker or the CLI may be changing the same tree
-	defer release()
-	g := load(s.tree)
-	n := g.Nodes[s.sel]
-	if n == nil || g.Info[s.sel].Kind == "head" {
-		return
-	}
-	switch n.Status {
-	case "needs-you":
-		appendLog(n, settledNote+oneLine(n.Outcome)+")", "human")
-		n.Status, n.Outcome = "ready", "You marked this settled."
-		s.msg = "marked settled"
-	case "done", "ready":
-		n.Status = "needs-you"
-		if n.Outcome == "You marked this settled." && strings.Contains(n.Body, settledNote) {
-			q := lastLogText(n, settledNote)
-			n.Outcome = strings.TrimSuffix(q, ")") // undo: the question it was waiting on comes back
-		}
-		appendLog(n, "you marked it as waiting for you again", "human")
-		s.msg = "marked waiting for you"
-	default:
-		s.msg = "x only flips between waiting for you and settled"
-		return
-	}
-	changed := []*Node{n}
-	settle(g, func(m *Node) {
-		if m != n {
-			changed = append(changed, m)
-		}
-	})
-	g.mutate(changed...)
-	s.reload()
-}
-
 // paste puts pasted text into the open prompt; with no prompt open it is
-// ignored, never run as keys.
+// ignored, so pasted text never runs as keys.
 func (s *seer) paste(text string) {
 	if !s.inputOn {
-		s.msg = "paste ignored: press t first to type a message"
+		s.msg = "paste ignored: press t, + or g first to type a message"
 		return
 	}
 	s.input = append(s.input, []rune(pasteText(text))...)
-}
-
-// branch adds a new idea under a card, as Prime's "+": the card appears in the
-// tree at once, and the idea goes to Claude tagged with it, so the turn that
-// follows lands on the new card instead of being guessed.
-func (s *seer) branch(parent, text string) {
-	if icBin() == "" {
-		s.msg = "needs intercom: " + icInstall
-		return
-	}
-	if s.ended {
-		s.msg = "the Claude in this tab has ended: start it again to branch off a card"
-		return
-	}
-	tree := s.tree
-	if abs, err := filepath.Abs(tree); err == nil {
-		tree = abs
-	}
-	release := lockTree(tree)
-	g := load(s.tree)
-	pn := g.Nodes[parent]
-	if pn == nil {
-		release()
-		s.msg = "that card is gone"
-		return
-	}
-	n := newNode(g, clip(oneLine(text), 48, false), s.st["agent"], []string{parent})
-	appendLog(n, "you branched this off “"+oneLine(pn.Title)+"”: "+oneLine(text), "human")
-	changed := []*Node{n}
-	if g.Info[parent] != nil && g.Info[parent].Kind != "head" && (pn.Status == "done" || pn.Status == "ready") {
-		pn.Status = "open" // a new idea under a settled point opens it again
-		appendLog(pn, "reopened: you branched `"+n.ID+"` off it", "human")
-		changed = append(changed, pn)
-	}
-	g.mutate(changed...)
-	release()
-	s.reload()
-	s.sel = n.ID
-	pkg := pkgName(s.root, s.pkg)
-	s.send(fmt.Sprintf("[code-tree · %s · %s · %s]\nNew idea, branching off “%s”: %s", pkg, n.ID, n.Title, pn.Title, text))
 }
