@@ -392,7 +392,7 @@ func (s *seer) render() {
 	if s.inputOn {
 		add(fg(colWait) + cut(" "+s.prompt+" › "+string(s.input)+"▏", s.w))
 	} else {
-		help := "↑↓ move · ←→ fold · enter read · + branch here · g go back here · t ask about it · x settle · d decide · f filter · / search · s sessions · ? help"
+		help := "↑↓ move · enter read · D all decisions · + branch here · g go back here · t ask about it · x settle · d decide · f filter · / search · ? help"
 		if s.msg != "" {
 			add(cut(" "+s.msg+cDim+"   "+help, s.w))
 		} else {
@@ -857,6 +857,8 @@ func (s *seer) key(k string) bool {
 				s.msg = "decision noted"
 			}
 		})
+	case "D":
+		s.overlay, s.overlayTop = s.allDecisions(), 0
 	case "f":
 		s.filter = (s.filter + 1) % len(filters)
 		s.layout()
@@ -902,6 +904,35 @@ func (s *seer) foldOrUp() {
 	}
 }
 
+// allDecisions lists every decision in the session in conversation order.
+func (s *seer) allDecisions() []string {
+	out := []string{cBold + "Decisions in this session" + cReset, ""}
+	k := 0
+	for _, r := range treeRows(s.g, nil) {
+		n := s.g.Nodes[r.id]
+		if len(n.Decisions) == 0 {
+			continue
+		}
+		out = append(out, fg(colMuted)+n.ID+"  "+cReset+n.Title)
+		for _, d := range n.Decisions {
+			for j, l := range wrapText(d, s.w-8, 0) {
+				lead := "  " + fg(colDecided) + "• " + cReset
+				if j > 0 {
+					lead = "    "
+				}
+				out = append(out, lead+l)
+			}
+			k++
+		}
+		out = append(out, "")
+	}
+	if k == 0 {
+		out = append(out, "No decisions yet. Your answers to Claude's questions, Claude's `ct here decide`,",
+			"d in this pane and choices you approve in a prompt all land here.")
+	}
+	return out
+}
+
 func helpText() []string {
 	return []string{
 		cBold + "code-tree" + cReset,
@@ -913,8 +944,10 @@ func helpText() []string {
 		"  ✓  settled                  ✎3  edited 3 files    D1  one decision",
 		"",
 		"  Below the list: what you said, what Claude answered, and what was decided.",
-		"  A small model only writes the titles. Claude itself marks questions and decisions",
-		"  (it runs `ct here ask` / `ct here decide`); your next prompt answers a question.",
+		"  Decisions come from your answers to Claude's multiple-choice questions (word for word),",
+		"  from Claude (`ct here decide`), from you (d), and from the small model that titles each",
+		"  prompt noting a choice you made or approved. Claude marks its questions with `ct here ask`;",
+		"  your next prompt answers them.",
 		"",
 		cBold + "Keys" + cReset,
 		"  ↑ ↓ / j k       move            pgup pgdn < >   jump",
@@ -925,6 +958,7 @@ func helpText() []string {
 		"  t               ask Claude about it, without moving",
 		"  x               settle it (or open it again); also clears a question that is not really waiting",
 		"  d               record your own decision on it",
+		"  D               every decision in this session, in order, with the prompt it came from",
 		"  f               show: everything / waiting for you / with decisions / that edited files",
 		"  /               search the text of every prompt and answer",
 		"  s               another session of this repo      F  follow this tab's Claude again",

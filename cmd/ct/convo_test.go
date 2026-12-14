@@ -258,3 +258,36 @@ func TestPlainTitle(t *testing.T) {
 		}
 	}
 }
+
+// Your answers to Claude's question tool become decisions on that prompt, word for word.
+func TestQuestionAnswersAreDecisions(t *testing.T) {
+	t.Setenv("CT_HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	lines := []string{
+		`{"type":"user","uuid":"u1","message":{"content":"redo the tree"}}`,
+		`{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"content":[{"type":"tool_use","id":"q1","name":"AskUserQuestion","input":{}}]}}`,
+		`{"type":"user","uuid":"r1","parentUuid":"a1","toolUseResult":{"questions":[],"answers":{"How should we redo it?":"Full rebuild (Recommended)"}},"message":{"content":[{"type":"tool_result","tool_use_id":"q1","content":"answered"}]}}`,
+		`{"type":"assistant","uuid":"a2","parentUuid":"r1","message":{"content":[{"type":"text","text":"Rebuilding."}]}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"a2","message":{"content":"<bash-input>ct install claude</bash-input>"}}`,
+		`{"type":"assistant","uuid":"a3","parentUuid":"u2","message":{"content":[{"type":"text","text":"ok"}]}}`,
+	}
+	_ = os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+	ps := readPrompts(path)
+	if len(ps) != 2 || len(ps[0].decisions) != 1 || ps[0].decisions[0] != "How should we redo it? → Full rebuild" {
+		t.Fatalf("prompts: %+v", ps)
+	}
+	if ps[1].text != "ran: ct install claude" {
+		t.Fatalf("a ! command: %q", ps[1].text)
+	}
+	g := load(runWorker(t, "s1", path))
+	if d := g.Nodes["p001"].Decisions; len(d) != 1 || d[0] != "How should we redo it? → Full rebuild" {
+		t.Fatalf("decisions on p001: %v", d)
+	}
+	s := &seer{session: "s1", results: make(chan string, 4), w: 100, h: 30}
+	t.Setenv("HERDR_TAB_ID", "")
+	s.reload()
+	s.key("D")
+	if all := strings.Join(s.overlay, "\n"); !strings.Contains(all, "Full rebuild") {
+		t.Fatalf("D overlay:\n%s", all)
+	}
+}

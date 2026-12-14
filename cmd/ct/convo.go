@@ -115,6 +115,7 @@ type prompt struct {
 	at           time.Time
 	text, reply  string
 	edited       []string // files Claude wrote or edited in answer
+	decisions    []string // your answers to Claude's multiple-choice questions, as "question → answer"
 }
 
 // readPrompts pulls each human prompt out of a Claude Code transcript (JSONL),
@@ -148,6 +149,7 @@ func readPrompts(path string) []prompt {
 					HookEvent string `json:"hookEvent"`
 					Content   string `json:"content"`
 				} `json:"attachment"`
+				ToolUseResult json.RawMessage `json:"toolUseResult"`
 			}
 			if json.Unmarshal(line, &l) == nil && !l.Sidechain {
 				if l.UUID != "" {
@@ -162,6 +164,24 @@ func readPrompts(path string) []prompt {
 				// an intercom message delivered with a prompt is part of what the human said
 				case l.Attachment.HookEvent == "UserPromptSubmit" && strings.HasPrefix(l.Attachment.Content, "[intercom]") && len(ps) > 0:
 					ps[len(ps)-1].text += "\n" + l.Attachment.Content
+				case l.Type == "user" && len(l.ToolUseResult) > 0 && len(ps) > 0:
+					// your answers to Claude's question tool are decisions, word for word
+					var r struct {
+						Answers map[string]string `json:"answers"`
+					}
+					if json.Unmarshal(l.ToolUseResult, &r) == nil {
+						qs := make([]string, 0, len(r.Answers))
+						for q := range r.Answers {
+							qs = append(qs, q)
+						}
+						sort.Strings(qs)
+						for _, q := range qs {
+							a := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(r.Answers[q]), "(Recommended)"))
+							if a != "" {
+								ps[len(ps)-1].decisions = append(ps[len(ps)-1].decisions, clip(oneLine(q), 90, false)+" → "+oneLine(a))
+							}
+						}
+					}
 				case l.Type == "user":
 					if t := userText(l.Message.Content); t != "" {
 						at, _ := time.Parse(time.RFC3339Nano, l.Timestamp)
@@ -246,6 +266,9 @@ func userText(raw json.RawMessage) string {
 
 // cleanPrompt drops harness wrappers so only what the human typed remains.
 func cleanPrompt(s string) string {
+	if a, b := strings.Index(s, "<bash-input>"), strings.Index(s, "</bash-input>"); a >= 0 && b > a {
+		return "ran: " + strings.TrimSpace(s[a+len("<bash-input>"):b]) // a ! command you ran in Claude
+	}
 	for _, tag := range []string{"system-reminder", "local-command-stdout", "local-command-caveat", "bash-stdout", "bash-stderr"} {
 		for {
 			a := strings.Index(s, "<"+tag)
@@ -327,7 +350,7 @@ func clip(s string, n int, keepEnd bool) string {
 
 // labelPrompt asks the small model for a node's title and one-line answer. This is
 // the only thing a model decides, and a wrong label is visible and harmless.
-func labelPrompt(p prompt, cwd string) (title, answer string) {
+func labelPrompt(p prompt, cwd string) (title, answer, decision string) {
 	in := fmt.Sprintf(`A developer said this to a coding agent:
 <said>
 %s
@@ -336,9 +359,10 @@ The agent answered (possibly cut short):
 <answer>
 %s
 </answer>
-Reply with exactly two lines and nothing else:
+Reply with exactly three lines and nothing else:
 title: what the developer asked or wanted, at most 6 words, no quotes
 answer: one plain sentence saying what the agent answered or did
+decision: a choice the developer made or approved here that later work must follow, in one short sentence, or none
 `, clip(p.text, 3000, false), clip(p.reply, 3000, true))
 	out, err := askModel(labelModel, in, cwd)
 	if err == nil {
@@ -353,6 +377,10 @@ answer: one plain sentence saying what the agent answered or did
 				title = v
 			case "answer":
 				answer = v
+			case "decision":
+				if d := strings.ToLower(strings.Trim(v, ". ")); d != "none" && d != "" && d != "n/a" {
+					decision = v
+				}
 			}
 		}
 	}
@@ -362,7 +390,7 @@ answer: one plain sentence saying what the agent answered or did
 	if answer == "" {
 		answer = firstSentence(p.reply)
 	}
-	return clip(oneLine(title), 70, false), clip(oneLine(answer), 240, false)
+	return clip(oneLine(title), 70, false), clip(oneLine(answer), 240, false), clip(oneLine(decision), 200, false)
 }
 
 // plainTitle is a title without a model: the start of the first line that
@@ -425,7 +453,7 @@ func askModel(model, prompt, cwd string) (string, error) {
 
 // labelRecent: only this many of the newest prompts get a model label in one
 // run; older ones (a first backfill of a long session) get plain titles.
-const labelRecent = 25
+const labelRecent = 200
 
 // cmdTurn adds every finished prompt of a session that is not in its tree yet.
 // One worker per session at a time; a second one just leaves.
@@ -483,9 +511,12 @@ func cmdTurn(a *Args) {
 		}
 		i := todo[0]
 		p := ps[i]
-		var title, answer string
+		var title, answer, decision string
 		if len(todo) <= labelRecent && strings.TrimSpace(p.reply) != "" {
-			title, answer = labelPrompt(p, cwd)
+			title, answer, decision = labelPrompt(p, cwd)
+			if decision != "" {
+				p.decisions = append(p.decisions, decision)
+			}
 		} else {
 			title, answer = plainTitle(p.text), firstSentence(p.reply)
 		}
@@ -526,6 +557,11 @@ func addPromptNode(id, tree string, p prompt, parent, title, answer, agent, root
 		}
 		if strings.IndexFunc(f, isControl) < 0 && !strings.Contains(f, ",") { // a list value is comma-separated
 			n.Touches = append(n.Touches, f)
+		}
+	}
+	for _, d := range p.decisions {
+		if !contains(n.Decisions, d) {
+			n.Decisions = append(n.Decisions, d)
 		}
 	}
 	n.Body = "\n## You\n\n" + strings.TrimSpace(p.text) + "\n\n## Claude\n\n" + clip(strings.TrimSpace(p.reply), 6000, false) + "\n\n## Log\n"
