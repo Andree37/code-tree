@@ -36,7 +36,7 @@ func paneWithTree(t *testing.T) *seer {
 func TestPaneShowsTheTree(t *testing.T) {
 	s := paneWithTree(t)
 	out := stripSGR(captureStdout(t, func() { s.render() }))
-	for _, want := range []string{"3 prompts", "1 waiting for you", "├─", "╰─", "?", "✎1",
+	for _, want := range []string{"3 prompts", "1 waiting for you", "├─", "╰─", "?", "1 file",
 		"asks", "PEG or recursive descent?", "you", "or a PEG?"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("pane is missing %q:\n%s", want, out)

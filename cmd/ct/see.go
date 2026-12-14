@@ -527,12 +527,12 @@ func (s *seer) rowLine(r treeRow) string {
 	}
 	var right []string
 	if len(n.Touches) > 0 {
-		right = append(right, fmt.Sprintf("✎%d", len(n.Touches)))
+		right = append(right, plural(len(n.Touches), "file"))
 	}
 	if len(n.Decisions) > 0 {
-		right = append(right, fmt.Sprintf("D%d", len(n.Decisions)))
+		right = append(right, plural(len(n.Decisions), "decision"))
 	}
-	rightText := strings.Join(right, " ")
+	rightText := strings.Join(right, " · ")
 	left := " " + r.prefix
 	if len(s.groups) > 0 && s.groups[0].title != "" {
 		left = "   " + r.prefix // inside a chapter
@@ -596,11 +596,9 @@ func (s *seer) chapterLine(id string) string {
 			here = true
 		}
 	}
-	right := fmt.Sprintf("%3d prompts", len(gr.rows))
+	right := plural(len(gr.rows), "prompt")
 	if decisions > 0 {
-		right += fmt.Sprintf("  D%-3d", decisions)
-	} else {
-		right += "      "
+		right += " · " + plural(decisions, "decision")
 	}
 	mark := "  "
 	if here {
@@ -1143,7 +1141,8 @@ func helpText() []string {
 		"  A branch comes from a rewind or an edit in Claude, or from + / g here.",
 		"",
 		"  ●  where Claude is now      ?  Claude asked you something and is waiting",
-		"  ✓  settled                  ✎3  edited 3 files    D1  one decision",
+		"  ✓  settled",
+		"  On the right: how many files Claude edited there and how many decisions were made.",
 		"",
 		"  Below the list: what you said, what Claude answered, and what was decided.",
 		"  Decisions come from your answers to Claude's multiple-choice questions (word for word),",
@@ -1283,4 +1282,12 @@ func (s *seer) paste(text string) {
 		return
 	}
 	s.input = append(s.input, []rune(pasteText(text))...)
+}
+
+// plural is "1 file", "3 files".
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
 }
