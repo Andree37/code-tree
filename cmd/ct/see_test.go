@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -48,17 +50,17 @@ func TestPaneShowsTheTree(t *testing.T) {
 // f filters, / searches, enter shows everything, x settles a question and x again brings it back.
 func TestPaneKeys(t *testing.T) {
 	s := paneWithTree(t)
-	s.key("f") // waiting for you
-	if len(s.rows) != 2 || s.rows[1].id != "p003" {
+	s.key("f") // waiting for you: the chapter row, then p003 with the prompt it follows
+	if len(s.rows) != 3 || s.rows[0].id != "#p001" || s.rows[2].id != "p003" {
 		t.Fatalf("waiting filter rows: %+v", s.rows)
 	}
 	s.key("\x1b") // clears the filter
-	if len(s.rows) != 3 {
+	if len(s.rows) != 4 {
 		t.Fatalf("esc should clear the filter: %d rows", len(s.rows))
 	}
 	s.search = "switched"
 	s.layout()
-	if len(s.rows) != 2 {
+	if len(s.rows) != 3 {
 		t.Fatalf("search rows: %d", len(s.rows))
 	}
 	s.search = ""
@@ -122,5 +124,44 @@ func TestCube256(t *testing.T) {
 		if got := cube256(c.in); got != c.want && !(c.want == 16 && got == 232) && !(c.want == 231 && got == 255) {
 			t.Errorf("cube256(%v) = %d, want %d", c.in, got, c.want)
 		}
+	}
+}
+
+// Chapters: an old tree is cut once; chapters fold to one row; enter opens one.
+func TestChapters(t *testing.T) {
+	s := paneWithTree(t)
+	// the worker built this tree with chapters as it went: one chapter so far
+	if chs, _ := readChapters("s1"); len(chs) != 1 || chs[0].first != "p001" {
+		t.Fatalf("chapters while building: %+v", chs)
+	}
+	// a tree from before chapters is cut into chapters with one call
+	_ = os.Remove(filepath.Join(sessionDir("s1"), "chapters"))
+	segment("s1", s.tree, t.TempDir())
+	chs, _ := readChapters("s1")
+	if len(chs) != 2 || chs[0].title != "Part one" || chs[1].first != "p003" {
+		t.Fatalf("segmented: %+v", chs)
+	}
+	s.open = nil
+	s.layout()
+	// the last chapter (where Claude is) starts open, the other is one row
+	var ids []string
+	for _, r := range s.rows {
+		ids = append(ids, r.id)
+	}
+	if strings.Join(ids, " ") != "#p001 #p003 p003" {
+		t.Fatalf("rows: %v", ids)
+	}
+	s.sel = "#p001"
+	s.key("\r")
+	if len(s.rows) != 5 {
+		t.Fatalf("enter should open the chapter: %d rows", len(s.rows))
+	}
+	out := stripSGR(captureStdout(t, func() { s.render() }))
+	if !strings.Contains(out, "Part one") || !strings.Contains(out, "2 prompts") {
+		t.Fatalf("chapter row:\n%s", out)
+	}
+	s.key("c") // c with all open closes all
+	if len(s.rows) != 2 {
+		t.Fatalf("c should close every chapter: %d rows", len(s.rows))
 	}
 }

@@ -29,6 +29,8 @@ type seer struct {
 	sel     string
 	top     int // first list row on screen
 	folded  map[string]bool
+	open    map[string]bool // chapters shown open, by the id of their first prompt
+	groups  []group         // the chapters, in reading order
 	filter  int    // index into filters
 	search  string // only rows whose text has this (and the prompts they follow)
 	w, h    int
@@ -250,20 +252,70 @@ func (s *seer) reload() {
 		}
 	}
 	// follow Claude: a new prompt becomes the selection
+	newPrompt := false
 	if cur := s.st["current"]; cur != "" && cur != s.last && s.g.Nodes[cur] != nil {
-		s.sel, s.last = cur, cur
+		s.sel, s.last, newPrompt = cur, cur, true
 	}
 	s.layout()
+	if newPrompt && s.open != nil { // follow Claude into its chapter
+		if k := s.chapterOf(s.sel); k != "" && !s.open[k] {
+			s.open[k] = true
+			s.layout()
+		}
+	}
 }
 
-// layout lists the rows the filter and search let through, each with the
-// prompts it follows, so a match never floats without its context.
+// group is one chapter: its title and its prompts in reading order.
+type group struct {
+	key, title string
+	rows       []treeRow
+}
+
+// chapterOf is the key of the chapter a prompt is in.
+func (s *seer) chapterOf(id string) string {
+	for _, gr := range s.groups {
+		for _, r := range gr.rows {
+			if r.id == id {
+				return gr.key
+			}
+		}
+	}
+	return ""
+}
+
+func (s *seer) group(key string) *group {
+	for i := range s.groups {
+		if s.groups[i].key == key {
+			return &s.groups[i]
+		}
+	}
+	return nil
+}
+
+// layout lists what is on screen: each chapter as one row, with its prompts
+// under it when it is open. A filter or search shows only matching prompts
+// (with the prompts they follow, so a match never floats without context),
+// inside their chapters.
 func (s *seer) layout() {
 	all := treeRows(s.g, s.folded)
-	if s.filter == 0 && s.search == "" {
-		s.rows = all
-	} else {
-		keep := map[string]bool{}
+	chs, _ := readChapters(s.session)
+	titles := map[string]string{}
+	for _, c := range chs {
+		titles[c.first] = c.title
+	}
+	s.groups = nil
+	for _, r := range all {
+		if t, ok := titles[r.id]; ok || len(s.groups) == 0 {
+			s.groups = append(s.groups, group{key: r.id, title: t})
+		}
+		s.groups[len(s.groups)-1].rows = append(s.groups[len(s.groups)-1].rows, r)
+	}
+	if len(chs) > 0 && len(s.groups) > 0 && s.groups[0].title == "" {
+		s.groups[0].title = "Start"
+	}
+	filtering := s.filter != 0 || s.search != ""
+	keep := map[string]bool{}
+	if filtering {
 		for _, r := range all {
 			if s.matches(r.id) {
 				keep[r.id] = true
@@ -272,11 +324,36 @@ func (s *seer) layout() {
 				}
 			}
 		}
-		s.rows = s.rows[:0]
-		for _, r := range all {
-			if keep[r.id] {
-				s.rows = append(s.rows, r)
+	}
+	if s.open == nil {
+		s.open = map[string]bool{}
+		if len(s.groups) > 0 { // start with the chapter Claude is in open
+			s.open[s.groups[len(s.groups)-1].key] = true
+		}
+	}
+	s.rows = nil
+	for _, gr := range s.groups {
+		var rows []treeRow
+		for _, r := range gr.rows {
+			if !filtering || keep[r.id] {
+				rows = append(rows, r)
 			}
+		}
+		if filtering && len(rows) == 0 {
+			continue
+		}
+		if gr.title == "" { // no chapters yet: just the prompts
+			s.rows = append(s.rows, rows...)
+			continue
+		}
+		s.rows = append(s.rows, treeRow{id: "#" + gr.key})
+		if filtering || s.open[gr.key] {
+			s.rows = append(s.rows, rows...)
+		}
+	}
+	if s.index(s.sel) < 0 && s.sel != "" && !strings.HasPrefix(s.sel, "#") {
+		if k := s.chapterOf(s.sel); k != "" && s.index("#"+k) >= 0 {
+			s.sel = "#" + k // inside a closed chapter: the chapter is selected
 		}
 	}
 	if s.index(s.sel) < 0 && len(s.rows) > 0 {
@@ -392,7 +469,7 @@ func (s *seer) render() {
 	if s.inputOn {
 		add(fg(colWait) + cut(" "+s.prompt+" › "+string(s.input)+"▏", s.w))
 	} else {
-		help := "↑↓ move · enter read · D all decisions · + branch here · g go back here · t ask about it · x settle · d decide · f filter · / search · ? help"
+		help := "↑↓ move · enter open/read · c all chapters · D all decisions · + branch here · g go back here · t ask about it · x settle · d decide · f filter · / search · ? help"
 		if s.msg != "" {
 			add(cut(" "+s.msg+cDim+"   "+help, s.w))
 		} else {
@@ -434,6 +511,9 @@ func (s *seer) drawList(listH int, add func(string)) {
 // rowLine: tree drawing, state mark, title, then what Claude answered, dimmed;
 // counts on the right: files edited, decisions.
 func (s *seer) rowLine(r treeRow) string {
+	if strings.HasPrefix(r.id, "#") {
+		return s.chapterLine(r.id)
+	}
 	n := s.g.Nodes[r.id]
 	selected := r.id == s.sel
 	base := ""
@@ -454,6 +534,9 @@ func (s *seer) rowLine(r treeRow) string {
 	}
 	rightText := strings.Join(right, " ")
 	left := " " + r.prefix
+	if len(s.groups) > 0 && s.groups[0].title != "" {
+		left = "   " + r.prefix // inside a chapter
+	}
 	titleW := s.w - visible(left) - 4 - visible(rightText) - 2
 	title := cut(n.Title, max(8, min(titleW, 60)))
 	rest := titleW - visible(title) - 3
@@ -487,12 +570,80 @@ func (s *seer) rowLine(r treeRow) string {
 	return line + base + strings.Repeat(" ", pad) + rightCol + rightText + base + " "
 }
 
+// chapterLine: open or closed, its title, and on the right how many prompts,
+// decisions and questions waiting for you it holds.
+func (s *seer) chapterLine(id string) string {
+	gr := s.group(strings.TrimPrefix(id, "#"))
+	if gr == nil {
+		return ""
+	}
+	base := ""
+	if id == s.sel {
+		base = bg(colSel)
+	}
+	arrow := "▸ "
+	if s.open[gr.key] || s.filter != 0 || s.search != "" {
+		arrow = "▾ "
+	}
+	decisions, waiting, here := 0, 0, false
+	for _, r := range gr.rows {
+		n := s.g.Nodes[r.id]
+		decisions += len(n.Decisions)
+		if n.Status == "needs-you" {
+			waiting++
+		}
+		if r.id == s.st["current"] {
+			here = true
+		}
+	}
+	right := fmt.Sprintf("%3d prompts", len(gr.rows))
+	if decisions > 0 {
+		right += fmt.Sprintf("  D%-3d", decisions)
+	} else {
+		right += "      "
+	}
+	mark := "  "
+	if here {
+		mark = fg(colHere) + "● " + cReset + base
+	}
+	wait := ""
+	if waiting > 0 {
+		wait = fg(colWait) + cBold + fmt.Sprintf("  %d waiting for you", waiting) + cReset + base
+	}
+	title := cut(gr.title, max(8, s.w-visible(right)-30))
+	left := " " + arrow + mark + cBold + title + cReset + base + wait
+	pad := s.w - visible(stripSGR(left)) - visible(right) - 1
+	if pad < 1 {
+		pad = 1
+	}
+	rightCol := fg(colMuted)
+	if decisions > 0 {
+		rightCol = fg(colDecided)
+	}
+	return base + left + strings.Repeat(" ", pad) + rightCol + right + base + " "
+}
+
 // detailLines is what the selected prompt was, below the list: your words,
 // Claude's answer, the question it waits on, decisions and files.
 func (s *seer) detailLines() []string {
 	n := s.g.Nodes[s.sel]
 	const lines = 6
 	var out []string
+	if gr := s.group(strings.TrimPrefix(s.sel, "#")); strings.HasPrefix(s.sel, "#") && gr != nil && !s.pickOn {
+		first, last := s.g.Nodes[gr.rows[0].id], s.g.Nodes[gr.rows[len(gr.rows)-1].id]
+		out = append(out, fmt.Sprintf(" %s%-7s%s %s", cBold, "chapter", cReset, cut(fmt.Sprintf("%d prompts, from “%s” to “%s”", len(gr.rows), first.Title, last.Title), s.w-10)))
+		for _, r := range gr.rows {
+			for _, d := range s.g.Nodes[r.id].Decisions {
+				if len(out) < lines {
+					out = append(out, fmt.Sprintf(" %s%-7s%s %s", fg(colDecided), "decided", cReset, cut(d, s.w-10)))
+				}
+			}
+		}
+		for len(out) < lines {
+			out = append(out, "")
+		}
+		return out
+	}
 	if n == nil || s.pickOn {
 		for len(out) < lines {
 			out = append(out, "")
@@ -769,6 +920,28 @@ func (s *seer) key(k string) bool {
 		}
 		return true
 	}
+	if strings.HasPrefix(s.sel, "#") { // a chapter row
+		key := strings.TrimPrefix(s.sel, "#")
+		switch k {
+		case "\r", "\n", " ":
+			s.open[key] = !s.open[key]
+			s.layout()
+			return true
+		case "\x1b[C", "l":
+			if !s.open[key] {
+				s.open[key] = true
+				s.layout()
+				return true
+			}
+		case "\x1b[D", "h":
+			s.open[key] = false
+			s.layout()
+			return true
+		case "+", "=", "g", "t", "x", "d":
+			s.msg = "open the chapter (enter) and pick a prompt in it"
+			return true
+		}
+	}
 	var n *Node
 	if s.g != nil {
 		n = s.g.Nodes[s.sel]
@@ -859,6 +1032,17 @@ func (s *seer) key(k string) bool {
 		})
 	case "D":
 		s.overlay, s.overlayTop = s.allDecisions(), 0
+	case "c": // open or close every chapter
+		anyClosed := false
+		for _, gr := range s.groups {
+			if !s.open[gr.key] {
+				anyClosed = true
+			}
+		}
+		for _, gr := range s.groups {
+			s.open[gr.key] = anyClosed
+		}
+		s.layout()
 	case "f":
 		s.filter = (s.filter + 1) % len(filters)
 		s.layout()
@@ -899,6 +1083,10 @@ func (s *seer) foldOrUp() {
 		s.layout()
 		return
 	}
+	if k := s.chapterOf(s.sel); k != "" && s.index("#"+k) >= 0 {
+		s.sel = "#" + k // ← on a prompt goes to its chapter
+		return
+	}
 	if len(f.Parents) > 0 && s.index(f.Parents[0]) >= 0 {
 		s.sel = f.Parents[0]
 	}
@@ -908,10 +1096,23 @@ func (s *seer) foldOrUp() {
 func (s *seer) allDecisions() []string {
 	out := []string{cBold + "Decisions in this session" + cReset, ""}
 	k := 0
+	chs, _ := readChapters(s.session)
+	titles := map[string]string{}
+	for _, c := range chs {
+		titles[c.first] = c.title
+	}
+	chapter, shown := "", ""
 	for _, r := range treeRows(s.g, nil) {
+		if t, ok := titles[r.id]; ok {
+			chapter = t
+		}
 		n := s.g.Nodes[r.id]
 		if len(n.Decisions) == 0 {
 			continue
+		}
+		if chapter != shown { // the chapter it is in, once
+			out = append(out, cBold+"── "+chapter+cReset)
+			shown = chapter
 		}
 		out = append(out, fg(colMuted)+n.ID+"  "+cReset+n.Title)
 		for _, d := range n.Decisions {
@@ -936,7 +1137,8 @@ func (s *seer) allDecisions() []string {
 func helpText() []string {
 	return []string{
 		cBold + "code-tree" + cReset,
-		"  Your conversation with the Claude in this tab, as a tree. Every prompt you send is a row.",
+		"  Your conversation with the Claude in this tab, as a tree. Every prompt you send is a row,",
+		"  grouped into chapters by topic (a small model only says where a chapter starts).",
 		"  Prompts that just follow each other stay in one column; a branch indents.",
 		"  A branch comes from a rewind or an edit in Claude, or from + / g here.",
 		"",
@@ -951,7 +1153,8 @@ func helpText() []string {
 		"",
 		cBold + "Keys" + cReset,
 		"  ↑ ↓ / j k       move            pgup pgdn < >   jump",
-		"  ← →  / h l      fold a branch / unfold (← on a plain row goes to the one before)",
+		"  enter / → / ←   on a chapter: open or close it      c  open or close every chapter",
+		"  ← →  / h l      on a prompt: fold a branch / unfold (← otherwise goes to its chapter)",
 		"  enter           read everything about it: your prompt, Claude's whole answer, files, history",
 		"  +               branch: a new idea from this point; your message goes to Claude and lands under it",
 		"  g               go back to this point and continue from there",

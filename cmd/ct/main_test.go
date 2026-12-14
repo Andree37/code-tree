@@ -29,7 +29,14 @@ func TestMain(m *testing.M) {
 	}
 	_ = os.WriteFile(filepath.Join(stub, "ic"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
 	// nor call a real model: a stub claude labels every prompt the same way
-	_ = os.WriteFile(filepath.Join(stub, "claude"), []byte("#!/bin/sh\ncat >/dev/null\necho 'title: Stub title'\necho 'answer: Stub answer.'\n"), 0o755)
+	// (and cuts every conversation into chapters at p001 and p003)
+	_ = os.WriteFile(filepath.Join(stub, "claude"), []byte(`#!/bin/sh
+in=$(cat)
+case "$in" in
+*"into chapters by topic"*) printf 'p001 | Part one\np003 | Part two\n' ;;
+*) printf 'title: Stub title\nanswer: Stub answer.\nchapter: same\n' ;;
+esac
+`), 0o755)
 	os.Setenv("PATH", stub+string(os.PathListSeparator)+os.Getenv("PATH"))
 	code := m.Run()
 	os.RemoveAll(stub)

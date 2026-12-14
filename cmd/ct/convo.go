@@ -350,8 +350,13 @@ func clip(s string, n int, keepEnd bool) string {
 
 // labelPrompt asks the small model for a node's title and one-line answer. This is
 // the only thing a model decides, and a wrong label is visible and harmless.
-func labelPrompt(p prompt, cwd string) (title, answer, decision string) {
-	in := fmt.Sprintf(`A developer said this to a coding agent:
+func labelPrompt(p prompt, chapter, cwd string) (title, answer, decision, newChapter string) {
+	ctx := "This is the first prompt of the conversation."
+	if chapter != "" {
+		ctx = "The conversation so far is in a chapter about: " + chapter
+	}
+	in := fmt.Sprintf(`%s
+A developer said this to a coding agent:
 <said>
 %s
 </said>
@@ -359,11 +364,12 @@ The agent answered (possibly cut short):
 <answer>
 %s
 </answer>
-Reply with exactly three lines and nothing else:
+Reply with exactly four lines and nothing else:
 title: what the developer asked or wanted, at most 6 words, no quotes
 answer: one plain sentence saying what the agent answered or did
 decision: a choice the developer made or approved here that later work must follow, in one short sentence, or none
-`, clip(p.text, 3000, false), clip(p.reply, 3000, true))
+chapter: same (it continues that chapter) or new: <the new topic, at most 5 words>
+`, ctx, clip(p.text, 3000, false), clip(p.reply, 3000, true))
 	out, err := askModel(labelModel, in, cwd)
 	if err == nil {
 		for _, l := range strings.Split(out, "\n") {
@@ -381,6 +387,13 @@ decision: a choice the developer made or approved here that later work must foll
 				if d := strings.ToLower(strings.Trim(v, ". ")); d != "none" && d != "" && d != "n/a" {
 					decision = v
 				}
+			case "chapter":
+				if rest, ok := strings.CutPrefix(strings.ToLower(v), "new"); ok {
+					newChapter = strings.TrimSpace(strings.TrimLeft(v[len(v)-len(rest):], ":- "))
+					if newChapter == "" {
+						newChapter = "(new topic)"
+					}
+				}
 			}
 		}
 	}
@@ -390,7 +403,10 @@ decision: a choice the developer made or approved here that later work must foll
 	if answer == "" {
 		answer = firstSentence(p.reply)
 	}
-	return clip(oneLine(title), 70, false), clip(oneLine(answer), 240, false), clip(oneLine(decision), 200, false)
+	if chapter == "" && newChapter == "" {
+		newChapter = title // the first prompt opens the first chapter
+	}
+	return clip(oneLine(title), 70, false), clip(oneLine(answer), 240, false), clip(oneLine(decision), 200, false), clip(oneLine(newChapter), 50, false)
 }
 
 // plainTitle is a title without a model: the start of the first line that
@@ -487,6 +503,9 @@ func cmdTurn(a *Args) {
 		st["transcript"], st["cwd"], st["repo"], st["agent"] = path, cwd, root, agent
 	})
 	tree := sessionTree(id)
+	if _, ok := readChapters(id); !ok && len(load(tree).IDs) > 1 {
+		segment(id, tree, cwd) // a tree from before chapters: cut it into chapters once
+	}
 	for {
 		ps := readPrompts(path)
 		complete, err := strconv.Atoi(readConvo(id)["complete"])
@@ -511,23 +530,34 @@ func cmdTurn(a *Args) {
 		}
 		i := todo[0]
 		p := ps[i]
-		var title, answer, decision string
+		chs, _ := readChapters(id)
+		current := ""
+		if len(chs) > 0 {
+			current = chs[len(chs)-1].title
+		}
+		var title, answer, decision, newChapter string
 		if len(todo) <= labelRecent && strings.TrimSpace(p.reply) != "" {
-			title, answer, decision = labelPrompt(p, cwd)
+			title, answer, decision, newChapter = labelPrompt(p, current, cwd)
 			if decision != "" {
 				p.decisions = append(p.decisions, decision)
 			}
 		} else {
 			title, answer = plainTitle(p.text), firstSentence(p.reply)
+			if current == "" {
+				newChapter = title
+			}
 		}
 		last := i == complete-1
-		addPromptNode(id, tree, p, have[p.parent], title, answer, agent, root, last)
+		nid := addPromptNode(id, tree, p, have[p.parent], title, answer, agent, root, last)
+		if newChapter != "" && nid != "" {
+			addChapter(id, nid, newChapter)
+		}
 	}
 }
 
 // addPromptNode writes one prompt's node. last: it is the newest finished
 // prompt, so `ct here` calls made during its turn belong to it.
-func addPromptNode(id, tree string, p prompt, parent, title, answer, agent, root string, last bool) {
+func addPromptNode(id, tree string, p prompt, parent, title, answer, agent, root string, last bool) string {
 	release := lockTree(tree)
 	defer release()
 	g := load(tree)
@@ -579,6 +609,90 @@ func addPromptNode(id, tree string, p prompt, parent, title, answer, agent, root
 	updateConvo(id, func(st convoState) {
 		st["current"], st["updated"] = nid, now()
 	})
+	return nid
+}
+
+// ---------------------------------------------------------------- chapters
+
+// A chapter is a run of prompts about one topic, in reading order. The file
+// sessions/<id>/chapters has one line per chapter: the id of its first prompt
+// and its title. A model only says where a chapter starts; nothing moves.
+type chapter struct{ first, title string }
+
+func readChapters(id string) ([]chapter, bool) {
+	data, err := os.ReadFile(filepath.Join(sessionDir(id), "chapters"))
+	if err != nil {
+		return nil, false
+	}
+	var out []chapter
+	for _, l := range strings.Split(string(data), "\n") {
+		if first, title, ok := strings.Cut(strings.TrimSpace(l), " "); ok {
+			out = append(out, chapter{first, strings.TrimSpace(title)})
+		}
+	}
+	return out, true
+}
+
+func writeChapters(id string, chs []chapter) {
+	var b strings.Builder
+	for _, c := range chs {
+		fmt.Fprintf(&b, "%s %s\n", c.first, oneLine(c.title))
+	}
+	_ = writeAtomic(filepath.Join(sessionDir(id), "chapters"), []byte(b.String()))
+}
+
+func addChapter(id, first, title string) {
+	chs, _ := readChapters(id)
+	for _, c := range chs {
+		if c.first == first {
+			return
+		}
+	}
+	writeChapters(id, append(chs, chapter{first, title}))
+}
+
+// segment cuts a whole tree into chapters with one model call, for sessions
+// that were built before chapters existed (or `ct chapters --redo`).
+func segment(id, tree, cwd string) {
+	g := load(tree)
+	rows := treeRows(g, nil)
+	if len(rows) == 0 {
+		return
+	}
+	var b strings.Builder
+	b.WriteString(`Below are the prompts of one conversation between a developer and a coding agent, in order
+(id | what the developer asked | what the agent did). Group consecutive prompts into chapters by topic,
+so the developer can follow the conversation at a glance: a chapter changes when the subject changes,
+not for every prompt. A long conversation usually has between 4 and 15 chapters.
+Reply with one line per chapter and nothing else: <id of its first prompt> | <chapter title, at most 5 words>
+
+`)
+	for _, r := range rows {
+		n := g.Nodes[r.id]
+		fmt.Fprintf(&b, "%s | %s | %s\n", n.ID, n.Title, clip(n.Outcome, 100, false))
+	}
+	out, err := askModel("sonnet", b.String(), cwd)
+	var chs []chapter
+	if err == nil {
+		order := map[string]int{}
+		for i, r := range rows {
+			order[r.id] = i
+		}
+		last := -1
+		for _, l := range strings.Split(out, "\n") {
+			first, title, ok := strings.Cut(l, "|")
+			first = strings.Trim(strings.TrimSpace(first), "`*-. ")
+			k, known := order[first]
+			if !ok || !known || k <= last {
+				continue // only cuts that move forward through prompts that exist
+			}
+			chs, last = append(chs, chapter{first, clip(oneLine(strings.Trim(strings.TrimSpace(title), "\"'`*")), 50, false)}), k
+		}
+	}
+	if len(chs) == 0 || chs[0].first != rows[0].id {
+		chs = append([]chapter{{rows[0].id, g.Nodes[rows[0].id].Title}}, chs...)
+	}
+	writeChapters(id, chs)
 }
 
 // ---------------------------------------------------------------- ct here
@@ -675,7 +789,15 @@ func printTree(g *Graph, current string) {
 		fmt.Println("(no prompts yet)")
 		return
 	}
+	chs, _ := readChapters(filepath.Base(filepath.Dir(g.Dir)))
+	titles := map[string]string{}
+	for _, c := range chs {
+		titles[c.first] = c.title
+	}
 	for _, r := range rows {
+		if t, ok := titles[r.id]; ok {
+			fmt.Printf("\n## %s\n", t)
+		}
 		n := g.Nodes[r.id]
 		mark := " "
 		switch {
