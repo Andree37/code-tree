@@ -31,8 +31,8 @@ type seer struct {
 	folded  map[string]bool
 	open    map[string]bool // chapters shown open, by the id of their first prompt
 	groups  []group         // the chapters, in reading order
-	filter  int    // index into filters
-	search  string // only rows whose text has this (and the prompts they follow)
+	filter  int             // index into filters
+	search  string          // only rows whose text has this (and the prompts they follow)
 	w, h    int
 	msg     string
 	sig     string
