@@ -155,6 +155,22 @@ question, decisions and edited files are shown below. Enter reads all of it; `f`
 for you, has decisions or edited files; `/` searches. It is plain text under
 `~/.local/state/code-tree/sessions/<id>/`, never in your repo.
 
+### Always beside your panes: `ct panel`
+
+`ct panel` prints a short read of the conversation for a narrow side panel: what waits for you, the
+earlier chapters folded to one line each, the chapter Claude is in with its last answer, and the latest
+decisions, fitted to `--width` and `--height`. The [herdr fork](https://github.com/Andree37/herdr)
+draws it natively on the right of your panes (`prefix+shift+b`), for the Claude in the focused pane:
+
+```toml
+# ~/.config/herdr/config.toml
+[ui]
+right_panel_command = "ct panel"
+```
+
+herdr runs it only while the panel is open and passes the focused pane's Claude session and the panel's
+size in the environment, so `ct panel` needs no flags there.
+
 ## Keeping up with the code
 
 The tree never touches your code repo: no hooks, no commit trailers, no files in it. It only reads git

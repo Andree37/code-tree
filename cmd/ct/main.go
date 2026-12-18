@@ -42,6 +42,13 @@ func (a *Args) Get(name, def string) string {
 	}
 	return def
 }
+func (a *Args) Int(name string, def int) int {
+	n, err := strconv.Atoi(a.Get(name, ""))
+	if err != nil {
+		return def
+	}
+	return n
+}
 func (a *Args) All(name string) []string { return a.flags[name] }
 func (a *Args) Bool(name string) bool {
 	v := strings.ToLower(a.Get(name, ""))
@@ -167,6 +174,9 @@ func init() {
 		{"talk", "ID TEXT", "message the agent on a node (its owner, else the agent in this herdr tab) via intercom", []flagSpec{{"to", "", true, "recipient: intercom name, tab, pane:<id>"}, fBy}, cmdTalk},
 		{"work", "ID", "ask the agent in this tab (or --to) to work on a node now", []flagSpec{{"to", "", true, "recipient: intercom name, tab, pane:<id>"}, fBy}, cmdWork},
 		{"see", "", "the conversation tree of the Claude in this herdr tab: every prompt is a card", []flagSpec{{"session", "", true, "follow this session (id, prefix or intercom name)"}}, cmdSee},
+		{"panel", "", "a short read of this tab's conversation for a side panel (herdr's right panel)", []flagSpec{
+			{"session", "", true, "session id"}, {"tab", "", true, "herdr tab id (default: $HERDR_TAB_ID)"},
+			{"width", "", true, "columns"}, {"height", "", true, "rows"}}, cmdPanel},
 		{"sessions", "", "Claude sessions with a conversation tree", nil, cmdSessions},
 		{"here", "ask QUESTION | decide TEXT | done | tree", "for Claude: mark this turn's card (a question for you, a decision), or print the tree", []flagSpec{{"session", "", true, "session id (default: the Claude session this runs in)"}}, cmdHere},
 		{"install", "claude", "add ct's hooks to ~/.claude/settings.json so sessions build their trees", nil, cmdInstall},
