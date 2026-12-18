@@ -179,3 +179,43 @@ func TestPanelNarrowAndRewoundChapter(t *testing.T) {
 		t.Fatalf("the current prompt is shown:\n%s", out)
 	}
 }
+
+func TestLine(t *testing.T) {
+	paneWithTree(t)
+	got := lineText("s1", 50)
+	if got != "? PEG or recursive descent?" {
+		t.Fatalf("waiting: %q", got)
+	}
+	if got := lineText("s1", 10); textWidth(got) > 10 || !strings.HasPrefix(got, "? PEG") {
+		t.Fatalf("width 10: %q", got)
+	}
+	g := load(sessionTree("s1"))
+	release := lockTree(sessionTree("s1"))
+	for _, n := range g.Nodes {
+		if n.Status == "needs-you" {
+			n.Status = "done"
+			g.mutate(n)
+		}
+	}
+	release()
+	if got := lineText("s1", 50); !strings.HasPrefix(got, "▸ ") {
+		t.Fatalf("no question: want the chapter, got %q", got)
+	}
+	if lineText("", 50) != "" {
+		t.Fatal("no session: empty")
+	}
+}
+
+func TestLineNeedsAHerdrTabOrSession(t *testing.T) {
+	paneWithTree(t)
+	t.Setenv("HERDR_ACTIVE_AGENT_SESSION_ID", "")
+	t.Setenv("HERDR_ACTIVE_TAB_ID", "")
+	t.Setenv("HERDR_TAB_ID", "")
+	if got := lineSession(&Args{}); got != "" {
+		t.Fatalf("no tab, no session: no guess, got %q", got)
+	}
+	t.Setenv("HERDR_ACTIVE_AGENT_SESSION_ID", "s1")
+	if got := lineSession(&Args{}); got != "s1" {
+		t.Fatalf("session from herdr: got %q", got)
+	}
+}

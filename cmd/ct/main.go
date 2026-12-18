@@ -177,6 +177,9 @@ func init() {
 		{"panel", "", "a short read of this tab's conversation for a side panel (herdr's right panel)", []flagSpec{
 			{"session", "", true, "session id"}, {"tab", "", true, "herdr tab id (default: $HERDR_TAB_ID)"},
 			{"width", "", true, "columns"}, {"height", "", true, "rows"}}, cmdPanel},
+		{"line", "", "one line for a status bar: the question the Claude in this herdr tab waits on, else its chapter", []flagSpec{
+			{"session", "", true, "session id"}, {"tab", "", true, "herdr tab id (default: $HERDR_TAB_ID)"},
+			{"width", "", true, "columns (default 50)"}}, cmdLine},
 		{"sessions", "", "Claude sessions with a conversation tree", nil, cmdSessions},
 		{"here", "ask QUESTION | decide TEXT | done | tree", "for Claude: mark this turn's card (a question for you, a decision), or print the tree", []flagSpec{{"session", "", true, "session id (default: the Claude session this runs in)"}}, cmdHere},
 		{"install", "claude", "add ct's hooks to ~/.claude/settings.json so sessions build their trees", nil, cmdInstall},

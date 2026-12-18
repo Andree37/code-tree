@@ -176,6 +176,27 @@ opens or closes it, `Enter` on a prompt opens `ct see` at that prompt in a popup
 herdr-ct plugin), `Esc` gives keys back. Drag its left edge to resize it. The chapters you open are
 remembered in `~/.local/state/code-tree/sessions/<id>/panel`.
 
+### One line in the tab bar: `ct line`
+
+`ct line` prints one line about the Claude in the focused tab: `? <question>` when it waits for you,
+else `▸ <chapter>`, and nothing when there is no Claude, so the entry disappears. In herdr's tab bar,
+next to intercom's unread count:
+
+```toml
+[[ui.tab_bar_right]]
+type = "command"
+command = "ct line --width 60"
+interval_seconds = 3
+
+[[ui.tab_bar_right]]
+type = "command"
+command = "ic unread"
+interval_seconds = 5
+```
+
+The herdr fork also passes the focused pane's Claude session to these commands and reruns them as soon
+as focus moves or that session changes.
+
 ## Keeping up with the code
 
 The tree never touches your code repo: no hooks, no commit trailers, no files in it. It only reads git
