@@ -91,15 +91,13 @@ func nameTab(id string) {
 	if want == "" {
 		return
 	}
-	run := func(args ...string) []byte {
+	run := func(args ...string) ([]byte, bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(ctx, bin, args...).Output()
-		if err != nil {
-			return nil
-		}
-		return out
+		return out, err == nil
 	}
+	get := func(args ...string) []byte { out, _ := run(args...); return out }
 	var p struct {
 		Result struct {
 			Pane struct {
@@ -107,7 +105,7 @@ func nameTab(id string) {
 			} `json:"pane"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(run("pane", "get", pane), &p) != nil || p.Result.Pane.TabID == "" {
+	if json.Unmarshal(get("pane", "get", pane), &p) != nil || p.Result.Pane.TabID == "" {
 		return
 	}
 	tab := p.Result.Pane.TabID
@@ -119,14 +117,14 @@ func nameTab(id string) {
 			} `json:"tab"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(run("tab", "get", tab), &t) != nil {
+	if json.Unmarshal(get("tab", "get", tab), &t) != nil {
 		return
 	}
 	label, st := t.Result.Tab.Label, readConvo(id)
 	if label == want || !autoTabName(label, t.Result.Tab.Number, st) {
 		return
 	}
-	if run("tab", "rename", tab, want) != nil {
+	if _, ok := run("tab", "rename", tab, want); ok {
 		updateConvo(id, func(st convoState) { st["tab-name"] = want })
 	}
 }

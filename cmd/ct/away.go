@@ -48,11 +48,11 @@ func markAwaySeen() {
 }
 
 // herdrClaudes: every pane herdr runs a Claude in, with its session and where
-// it is ("space / tab").
-func herdrClaudes() []awayAgent {
+// it is ("space / tab"); false when herdr could not be asked.
+func herdrClaudes() ([]awayAgent, bool) {
 	bin := herdrBin()
 	if bin == "" {
-		return nil
+		return nil, false
 	}
 	get := func(v any, args ...string) bool {
 		out, err := exec.Command(bin, args...).Output()
@@ -87,7 +87,7 @@ func herdrClaudes() []awayAgent {
 		} `json:"result"`
 	}
 	if !get(&panes, "pane", "list") {
-		return nil
+		return nil, false
 	}
 	get(&tabs, "tab", "list")
 	get(&spaces, "workspace", "list")
@@ -106,7 +106,7 @@ func herdrClaudes() []awayAgent {
 		out = append(out, awayAgent{pane: p.PaneID, session: p.Session.Value, status: p.AgentStatus,
 			where: clean(spaceName[p.WorkspaceID]) + " / " + clean(tabName[p.TabID])})
 	}
-	return out
+	return out, true
 }
 
 // awayStats fills in what an agent's session did since then.
@@ -251,8 +251,13 @@ func shortDur(d time.Duration) string {
 
 func cmdAway(a *Args) {
 	since := awaySince()
+	asked := false // herdr answered at least once: only then is closing "seen"
 	build := func(w int) []string {
-		agents := herdrClaudes()
+		agents, ok := herdrClaudes()
+		if !ok {
+			return []string{pBold + "While you were away" + pReset, "", pWait + "Could not ask herdr for its agents." + pReset}
+		}
+		asked = true
 		for i := range agents {
 			awayStats(&agents[i], since)
 		}
@@ -290,6 +295,8 @@ func cmdAway(a *Args) {
 		}
 		return true
 	}
-	defer markAwaySeen()
 	runLivePanel(p, "While you were away", saved)
+	if asked {
+		markAwaySeen()
+	}
 }

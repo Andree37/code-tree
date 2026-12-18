@@ -20,6 +20,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -121,8 +122,12 @@ type prompt struct {
 	decisions    []string      // your answers to Claude's multiple-choice questions, as "question → answer"
 }
 
-// busyGap: the most one quiet stretch of a turn counts toward its busy time.
-const busyGap = 5 * time.Minute
+// busyGap: the most one quiet stretch of Claude's counts toward a turn's busy
+// time; toolGap: the most one tool run counts.
+const (
+	busyGap = 5 * time.Minute
+	toolGap = 30 * time.Minute
+)
 
 // readPrompts pulls each human prompt out of a Claude Code transcript (JSONL),
 // with the prompt it follows, Claude's text reply and the files it edited.
@@ -158,13 +163,20 @@ func readPrompts(path string) []prompt {
 				ToolUseResult json.RawMessage `json:"toolUseResult"`
 			}
 			if json.Unmarshal(line, &l) == nil && !l.Sidechain {
-				// a turn's busy time: the gaps between its entries, each at most
-				// busyGap, so time Claude sat waiting for you hardly counts
-				work := l.Type == "assistant" || (l.Type == "user" && len(l.ToolUseResult) > 0)
-				if at, err := time.Parse(time.RFC3339Nano, l.Timestamp); err == nil && work && len(ps) > 0 {
+				// a turn's busy time: the gaps between its entries. A tool's run
+				// counts up to toolGap (tests, subagents), Claude's own steps up to
+				// busyGap, and the time you took to answer its question not at all.
+				result := l.Type == "user" && len(l.ToolUseResult) > 0
+				if at, err := time.Parse(time.RFC3339Nano, l.Timestamp); err == nil && (l.Type == "assistant" || result) && len(ps) > 0 {
 					p := &ps[len(ps)-1]
 					if !p.last.IsZero() && at.After(p.last) {
-						p.busy += min(at.Sub(p.last), busyGap)
+						switch gap := at.Sub(p.last); {
+						case result && bytes.Contains(l.ToolUseResult, []byte(`"answers"`)): // you answering
+						case result:
+							p.busy += min(gap, toolGap)
+						default:
+							p.busy += min(gap, busyGap)
+						}
 					}
 					if at.After(p.last) {
 						p.last = at
@@ -183,6 +195,9 @@ func readPrompts(path string) []prompt {
 				case l.Attachment.HookEvent == "UserPromptSubmit" && strings.HasPrefix(l.Attachment.Content, "[intercom]") && len(ps) > 0:
 					ps[len(ps)-1].text += "\n" + l.Attachment.Content
 				case l.Type == "user" && len(l.ToolUseResult) > 0 && len(ps) > 0:
+					// an edit's result: the lines it really changed (a rejected edit has none)
+					a, g := patchLines(l.ToolUseResult)
+					ps[len(ps)-1].added, ps[len(ps)-1].gone = ps[len(ps)-1].added+a, ps[len(ps)-1].gone+g
 					// your answers to Claude's question tool are decisions, word for word
 					var r struct {
 						Answers map[string]string `json:"answers"`
@@ -206,9 +221,8 @@ func readPrompts(path string) []prompt {
 						ps = append(ps, prompt{uuid: l.UUID, parent: l.Parent, at: at, last: at, text: t})
 					}
 				case l.Type == "assistant" && len(ps) > 0:
-					text, edited, added, gone := assistantParts(l.Message.Content)
+					text, edited := assistantParts(l.Message.Content)
 					last := &ps[len(ps)-1]
-					last.added, last.gone = last.added+added, last.gone+gone
 					if text != "" {
 						last.reply = strings.TrimSpace(last.reply + "\n" + text)
 					}
@@ -318,10 +332,8 @@ func cleanPrompt(s string) string {
 
 var editTools = map[string]bool{"Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true}
 
-// assistantParts is an assistant message's text and the files its tools edited.
-// assistantParts: an assistant message's text, the files its edits touch, and
-// how many lines those edits add and remove (a Write adds all of its lines).
-func assistantParts(raw json.RawMessage) (string, []string, int, int) {
+// assistantParts: an assistant message's text and the files its edits touch.
+func assistantParts(raw json.RawMessage) (string, []string) {
 	var parts []struct {
 		Type  string          `json:"type"`
 		Name  string          `json:"name"`
@@ -329,10 +341,9 @@ func assistantParts(raw json.RawMessage) (string, []string, int, int) {
 		Input json.RawMessage `json:"input"`
 	}
 	if json.Unmarshal(raw, &parts) != nil {
-		return "", nil, 0, 0
+		return "", nil
 	}
 	var text, files []string
-	added, gone := 0, 0
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
@@ -344,14 +355,6 @@ func assistantParts(raw json.RawMessage) (string, []string, int, int) {
 			var in struct {
 				FilePath     string `json:"file_path"`
 				NotebookPath string `json:"notebook_path"`
-				Old          string `json:"old_string"`
-				New          string `json:"new_string"`
-				Content      string `json:"content"`
-				Source       string `json:"new_source"`
-				Edits        []struct {
-					Old string `json:"old_string"`
-					New string `json:"new_string"`
-				} `json:"edits"`
 			}
 			if json.Unmarshal(p.Input, &in) == nil {
 				for _, f := range []string{in.FilePath, in.NotebookPath} {
@@ -359,16 +362,39 @@ func assistantParts(raw json.RawMessage) (string, []string, int, int) {
 						files = append(files, f)
 					}
 				}
-				a, g := lineDiff(in.Old, in.New)
-				added, gone = added+a+lineCount(in.Content)+lineCount(in.Source), gone+g
-				for _, e := range in.Edits {
-					a, g := lineDiff(e.Old, e.New)
-					added, gone = added+a, gone+g
-				}
 			}
 		}
 	}
-	return strings.Join(text, "\n"), files, added, gone
+	return strings.Join(text, "\n"), files
+}
+
+// patchLines: the lines an edit's tool result says it added and removed: its
+// patch when it changed a file, all of its content when it created one.
+func patchLines(raw json.RawMessage) (added, gone int) {
+	var r struct {
+		Type    string `json:"type"`
+		Content string `json:"content"`
+		Patch   []struct {
+			Lines []string `json:"lines"`
+		} `json:"structuredPatch"`
+	}
+	if json.Unmarshal(raw, &r) != nil {
+		return 0, 0
+	}
+	for _, h := range r.Patch {
+		for _, l := range h.Lines {
+			switch {
+			case strings.HasPrefix(l, "+"):
+				added++
+			case strings.HasPrefix(l, "-"):
+				gone++
+			}
+		}
+	}
+	if len(r.Patch) == 0 && r.Type == "create" {
+		added = lineCount(r.Content)
+	}
+	return added, gone
 }
 
 func lineCount(s string) int {
@@ -376,28 +402,6 @@ func lineCount(s string) int {
 		return 0
 	}
 	return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
-}
-
-// lineDiff: lines an edit adds and removes, like a diff's +/- once the lines
-// both sides share (from the start and the end) are left out.
-func lineDiff(old, new string) (int, int) {
-	if old == "" && new == "" {
-		return 0, 0
-	}
-	split := func(t string) []string {
-		if t == "" {
-			return nil
-		}
-		return strings.Split(t, "\n")
-	}
-	a, b := split(old), split(new)
-	for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
-		a, b = a[1:], b[1:]
-	}
-	for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
-		a, b = a[:len(a)-1], b[:len(b)-1]
-	}
-	return len(b), len(a)
 }
 
 func clip(s string, n int, keepEnd bool) string {
@@ -622,8 +626,22 @@ func cmdTurn(a *Args) {
 	nameTab(id)
 }
 
-// backfillTurns gives prompt nodes from before ct kept them their busy time
-// and line counts, from the transcript, once ("busy" 0: unknown).
+// turnStats versions how busy and lines are counted: a node with another (or
+// none) is counted again from the transcript.
+const turnStats = "2"
+
+// setTurnStats keeps a prompt's busy time and line counts on its node.
+func setTurnStats(n *Node, p prompt) {
+	n.Extra["turn"] = turnStats
+	n.Extra["busy"] = strconv.Itoa(int(p.busy.Seconds()))
+	delete(n.Extra, "lines")
+	if p.added > 0 || p.gone > 0 {
+		n.Extra["lines"] = fmt.Sprintf("+%d -%d", p.added, p.gone)
+	}
+}
+
+// backfillTurns counts busy time and lines for prompt nodes that have none, or
+// were counted the old way, from the transcript.
 func backfillTurns(tree string, ps []prompt) {
 	release := lockTree(tree)
 	defer release()
@@ -636,13 +654,10 @@ func backfillTurns(tree string, ps []prompt) {
 	for _, nid := range g.IDs {
 		n := g.Nodes[nid]
 		p, ok := byUUID[n.Extra["uuid"]]
-		if !ok || n.Extra["busy"] != "" {
+		if !ok || n.Extra["turn"] == turnStats {
 			continue
 		}
-		n.Extra["busy"] = strconv.Itoa(int(p.busy.Seconds()))
-		if (p.added > 0 || p.gone > 0) && n.Extra["lines"] == "" {
-			n.Extra["lines"] = fmt.Sprintf("+%d -%d", p.added, p.gone)
-		}
+		setTurnStats(n, p)
 		changed = append(changed, n)
 	}
 	if len(changed) > 0 {
@@ -684,12 +699,7 @@ func addPromptNode(id, tree string, p prompt, parent, title, answer, agent, root
 			n.Touches = append(n.Touches, f)
 		}
 	}
-	if p.busy > 0 {
-		n.Extra["busy"] = strconv.Itoa(int(p.busy.Seconds()))
-	}
-	if p.added > 0 || p.gone > 0 {
-		n.Extra["lines"] = fmt.Sprintf("+%d -%d", p.added, p.gone)
-	}
+	setTurnStats(n, p)
 	for _, d := range p.decisions {
 		if !contains(n.Decisions, d) {
 			n.Decisions = append(n.Decisions, d)

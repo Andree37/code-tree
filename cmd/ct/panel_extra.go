@@ -135,11 +135,16 @@ func chapterByFirst(id, first string) (*Graph, panelChapter, bool) {
 	return g, panelChapter{}, false
 }
 
-// listItem resolves "first.i" to item i of a chapter's files or links.
+// listItem resolves "first.i" to item i of a chapter's files or links (the
+// index after the last dot: a node id may hold dots).
 func listItem(id, ref string, files bool) string {
-	first, n, ok := strings.Cut(ref, ".")
-	i, err := strconv.Atoi(n)
-	if !ok || err != nil || i < 0 {
+	cut := strings.LastIndex(ref, ".")
+	if cut < 0 {
+		return ""
+	}
+	first := ref[:cut]
+	i, err := strconv.Atoi(ref[cut+1:])
+	if err != nil || i < 0 {
 		return ""
 	}
 	g, c, ok := chapterByFirst(id, first)
@@ -226,14 +231,24 @@ func fmtTook(secs string) string {
 
 // contextUse: how many tokens Claude's context holds after its last message,
 // and the model, from the end of the session's transcript.
+// It reads the last 256KB, and further back only when that holds no usage.
 func contextUse(transcript string) (used int, model string) {
+	for _, tail := range []int64{256 << 10, 4 << 20} {
+		if used, model = contextUseTail(transcript, tail); used > 0 {
+			return used, model
+		}
+	}
+	return 0, ""
+}
+
+func contextUseTail(transcript string, tail int64) (used int, model string) {
 	f, err := os.Open(transcript)
 	if err != nil {
 		return 0, ""
 	}
 	defer f.Close()
-	if info, err := f.Stat(); err == nil && info.Size() > 1<<20 {
-		_, _ = f.Seek(info.Size()-1<<20, io.SeekStart)
+	if info, err := f.Stat(); err == nil && info.Size() > tail {
+		_, _ = f.Seek(info.Size()-tail, io.SeekStart)
 	}
 	rd := bufio.NewReaderSize(f, 1<<20)
 	for {
@@ -312,6 +327,13 @@ type pastDecision struct {
 	text, session, prompt, when string
 }
 
+// earlierCache keeps the decisions read per session, by its tree's stamp, so
+// a panel rebuild only reads the trees that changed.
+var earlierCache = map[string]struct {
+	stamp string
+	decs  []pastDecision
+}{}
+
 // earlierDecisions: decisions from the other sessions in this session's repo,
 // newest first, at most max.
 func earlierDecisions(id string, max int) []pastDecision {
@@ -320,18 +342,35 @@ func earlierDecisions(id string, max int) []pastDecision {
 		return nil
 	}
 	var out []pastDecision
-	for _, s := range listSessions(repo) {
-		if s.id == id {
+	entries, _ := os.ReadDir(filepath.Join(convoHome(), "sessions"))
+	for _, e := range entries {
+		sid := e.Name()
+		if sid == id {
 			continue
 		}
-		g := load(filepath.Join(sessionDir(s.id), treeDir))
+		st := readConvo(sid)
+		if st["current"] == "" || st["repo"] != repo {
+			continue
+		}
+		stamp := panelSignature(sid)
+		if c, ok := earlierCache[sid]; ok && c.stamp == stamp {
+			out = append(out, c.decs...)
+			continue
+		}
+		var decs []pastDecision
+		g := load(filepath.Join(sessionDir(sid), treeDir))
 		cleanGraph(g)
 		for _, nid := range g.IDs {
 			n := g.Nodes[nid]
 			for _, d := range n.Decisions {
-				out = append(out, pastDecision{text: d, session: s.id, prompt: nid, when: n.Created})
+				decs = append(decs, pastDecision{text: d, session: sid, prompt: nid, when: n.Created})
 			}
 		}
+		earlierCache[sid] = struct {
+			stamp string
+			decs  []pastDecision
+		}{stamp, decs}
+		out = append(out, decs...)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].when > out[j].when })
 	if len(out) > max {

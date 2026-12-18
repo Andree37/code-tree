@@ -9,39 +9,50 @@ import (
 	"unicode/utf8"
 )
 
-func TestLineDiffAndCount(t *testing.T) {
-	if a, g := lineDiff("a\nb\nc", "a\nx\ny\nc"); a != 2 || g != 1 {
-		t.Fatalf("lineDiff: +%d -%d", a, g)
+func TestPatchLines(t *testing.T) {
+	edit := `{"filePath":"/r/x.go","structuredPatch":[{"lines":[" a","-b","+c","+d"]},{"lines":["-e"]}]}`
+	if a, g := patchLines([]byte(edit)); a != 2 || g != 2 {
+		t.Fatalf("edit: +%d -%d", a, g)
 	}
-	if a, g := lineDiff("", "one\ntwo"); a != 2 || g != 0 {
-		t.Fatalf("new text: +%d -%d", a, g)
+	if a, g := patchLines([]byte(`{"type":"create","content":"one\ntwo\n"}`)); a != 2 || g != 0 {
+		t.Fatalf("create: +%d -%d", a, g)
+	}
+	if a, g := patchLines([]byte(`{"answers":{"q":"a"}}`)); a != 0 || g != 0 {
+		t.Fatal("not an edit")
 	}
 	if lineCount("") != 0 || lineCount("x\n") != 1 || lineCount("x\ny") != 2 {
 		t.Fatal("lineCount")
 	}
 }
 
-// A turn's busy time counts its entries' gaps, each at most busyGap: a long
-// wait for you hardly counts.
+// A turn's busy time: Claude's steps (at most busyGap each), tool runs (at
+// most toolGap), never the time you took to answer its question. Lines come
+// from the edits' results.
 func TestBusyTime(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t.jsonl")
 	at := func(m int) string {
-		return time.Date(2026, 12, 1, 10, m, 0, 0, time.UTC).Format(time.RFC3339Nano)
+		return time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).Add(time.Duration(m) * time.Minute).Format(time.RFC3339Nano)
 	}
 	lines := []string{
 		`{"type":"user","uuid":"u1","timestamp":"` + at(0) + `","message":{"content":"go"}}`,
-		`{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"` + at(2) + `","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/r/x.go","old_string":"a\nb","new_string":"a\nc\nd"}}]}}`,
-		// you took 40 minutes to answer a question tool: counts 5
-		`{"type":"user","uuid":"r1","parentUuid":"a1","timestamp":"` + at(42) + `","toolUseResult":{"answers":{}},"message":{"content":[{"type":"tool_result","content":"ok"}]}}`,
-		`{"type":"assistant","uuid":"a2","parentUuid":"r1","timestamp":"` + at(43) + `","message":{"content":[{"type":"text","text":"done"}]}}`,
-		`{"type":"user","uuid":"u2","parentUuid":"a2","timestamp":"` + at(50) + `","message":{"content":"next"}}`,
+		`{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"` + at(2) + `","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/r/x.go"}}]}}`,
+		`{"type":"user","uuid":"t1","parentUuid":"a1","timestamp":"` + at(3) + `","toolUseResult":{"filePath":"/r/x.go","structuredPatch":[{"lines":["-a","+b","+c"]}]},"message":{"content":[{"type":"tool_result","content":"ok"}]}}`,
+		// a 20 minute test run counts in full
+		`{"type":"assistant","uuid":"a2","parentUuid":"t1","timestamp":"` + at(4) + `","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}`,
+		`{"type":"user","uuid":"t2","parentUuid":"a2","timestamp":"` + at(24) + `","toolUseResult":{"stdout":"ok"},"message":{"content":[{"type":"tool_result","content":"ok"}]}}`,
+		// you took 40 minutes to answer its question: not busy
+		`{"type":"assistant","uuid":"a3","parentUuid":"t2","timestamp":"` + at(25) + `","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","input":{}}]}}`,
+		`{"type":"user","uuid":"r1","parentUuid":"a3","timestamp":"` + at(65) + `","toolUseResult":{"answers":{}},"message":{"content":[{"type":"tool_result","content":"ok"}]}}`,
+		// a long quiet stretch of Claude's counts busyGap at most
+		`{"type":"assistant","uuid":"a4","parentUuid":"r1","timestamp":"` + at(80) + `","message":{"content":[{"type":"text","text":"done"}]}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"a4","timestamp":"` + at(90) + `","message":{"content":"next"}}`,
 	}
 	_ = os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
 	ps := readPrompts(path)
 	if len(ps) != 2 {
 		t.Fatalf("%d prompts", len(ps))
 	}
-	if want := 2*time.Minute + busyGap + time.Minute; ps[0].busy != want {
+	if want := 2*time.Minute + time.Minute + time.Minute + 20*time.Minute + time.Minute + busyGap; ps[0].busy != want {
 		t.Fatalf("busy %v, want %v", ps[0].busy, want)
 	}
 	if ps[0].added != 2 || ps[0].gone != 1 {

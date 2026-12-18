@@ -33,8 +33,8 @@ func TestAway(t *testing.T) {
 	stubHerdrPanes(t, `{"pane_id":"w1:p2","tab_id":"w1:t2","workspace_id":"w1","agent":"claude","agent_status":"idle","agent_session":{"value":"gone"}},`+
 		`{"pane_id":"w1:p1","tab_id":"w1:t1","workspace_id":"w1","agent":"claude","agent_status":"blocked","agent_session":{"value":"s1"}},`+
 		`{"pane_id":"w1:p3","tab_id":"w1:t2","workspace_id":"w1","agent":"","agent_status":"idle"}`)
-	agents := herdrClaudes()
-	if len(agents) != 2 {
+	agents, ok := herdrClaudes()
+	if !ok || len(agents) != 2 {
 		t.Fatalf("claudes: %+v", agents)
 	}
 	since := time.Date(2026, 12, 1, 0, 0, 0, 0, time.Local) // before the fixture's prompts
@@ -73,7 +73,8 @@ func TestAwayLiveGoesToTheAgent(t *testing.T) {
 	focused := filepath.Join(filepath.Dir(os.Getenv("HERDR_BIN_PATH")), "focused")
 	p := &livePanel{focused: true, anchor: -1, clicked: -1, w: 60, h: 20}
 	p.source = func(w int) ([]string, string) {
-		l := awayLines(herdrClaudes(), time.Now(), w)
+		agents, _ := herdrClaudes()
+		l := awayLines(agents, time.Now(), w)
 		return l, strings.Join(l, "\n")
 	}
 	p.onAct = func(id string) bool {
@@ -94,5 +95,20 @@ func TestAwayLiveGoesToTheAgent(t *testing.T) {
 	q := &livePanel{source: p.source, w: 60, h: 20}
 	if q.key("\x1b") {
 		t.Fatal("Esc closes a popup view")
+	}
+}
+
+// Without herdr there is nothing to read, and nothing is marked seen.
+func TestAwayWithoutHerdr(t *testing.T) {
+	t.Setenv("CT_HOME", t.TempDir())
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("HERDR_SOCKET_PATH", "")
+	if _, ok := herdrClaudes(); ok {
+		t.Fatal("no herdr: not ok")
+	}
+	stubHerdrPanes(t, "")
+	_ = os.WriteFile(os.Getenv("HERDR_BIN_PATH"), []byte("#!/bin/sh\nexit 1\n"), 0o755)
+	if _, ok := herdrClaudes(); ok {
+		t.Fatal("herdr failing: not ok")
 	}
 }
