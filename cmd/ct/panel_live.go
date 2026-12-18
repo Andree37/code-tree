@@ -7,6 +7,7 @@ package main
 //	j/k ↑/↓       move        PgUp/PgDn ctrl-u/ctrl-d   page
 //	g/G           top/bottom  Enter (or click a line twice)  act
 //	wheel         scroll      q                          close
+//	/             search the conversation (Esc leaves the search)
 //
 // Enter on a chapter opens or closes it; on a prompt or decision it opens
 // `ct see` at that prompt in a herdr popup. Until you move, the pane keeps
@@ -43,6 +44,10 @@ type livePanel struct {
 	clicked int // the line clicked last, and when (a second click acts)
 	clickAt time.Time
 	sig     string // what the lines were built from
+	ctxKey  string // the transcript's size and time when ctx was read
+	ctx     string // the context line
+	search  bool   // typing a search
+	query   []rune
 	drawn   string
 }
 
@@ -152,7 +157,18 @@ func (p *livePanel) reload() {
 		p.session, p.sel, p.top, p.follow = id, 0, 0, true
 	}
 	noteOn := p.note != "" && time.Since(p.noteAt) < 6*time.Second
-	sig := fmt.Sprintf("%s|%d|%v|%s", id, p.w, noteOn, panelSignature(id))
+	if tr := readConvo(id)["transcript"]; id != "" {
+		key := ""
+		if info, err := os.Stat(tr); err == nil {
+			key = fmt.Sprintf("%s%d%d", tr, info.Size(), info.ModTime().UnixNano())
+		}
+		if key != p.ctxKey {
+			p.ctxKey, p.ctx = key, contextLine(id, p.w-1)
+		}
+	} else {
+		p.ctxKey, p.ctx = "", ""
+	}
+	sig := fmt.Sprintf("%s|%d|%v|%s|%s|%v|%s", id, p.w, noteOn, p.ctx, panelSignature(id), p.search, string(p.query))
 	if sig == p.sig {
 		p.clamp(p.follow)
 		return
@@ -165,7 +181,14 @@ func (p *livePanel) reload() {
 		}
 	}
 	p.anchor = -1
-	for _, l := range panelLines(id, p.w-1, 0) {
+	if p.ctx != "" && !p.search {
+		lines, ids = append(lines, p.ctx), append(ids, "")
+	}
+	src := panelLines(id, p.w-1, 0)
+	if p.search {
+		src = searchLines(id, string(p.query), p.w-1)
+	}
+	for _, l := range src {
 		text, ref, _ := strings.Cut(l, "\x1f")
 		if strings.HasPrefix(ref, "*") {
 			ref = ref[1:]
@@ -174,10 +197,26 @@ func (p *livePanel) reload() {
 		lines, ids = append(lines, text), append(ids, ref)
 	}
 	p.lines, p.ids = lines, ids
+	if p.search && (p.sel >= len(ids) || p.sel < 0 || ids[p.sel] == "") { // on the first result
+		for i, x := range ids {
+			if x != "" {
+				p.sel = i
+				break
+			}
+		}
+	}
 	if p.follow && p.anchor >= 0 {
 		p.sel = p.anchor
 	}
 	p.clamp(p.follow)
+}
+
+// view: the rows that show lines (the search prompt takes the last one).
+func (p *livePanel) view() int {
+	if p.search {
+		return max(p.h-1, 1)
+	}
+	return p.h
 }
 
 // clamp keeps sel on a line and the view on the text; with show, sel in view
@@ -187,18 +226,19 @@ func (p *livePanel) clamp(show bool) {
 	if show && p.sel < p.top {
 		p.top = p.sel
 	}
-	if show && p.sel >= p.top+p.h {
-		p.top = p.sel - p.h + 1
+	if show && p.sel >= p.top+p.view() {
+		p.top = p.sel - p.view() + 1
 		if p.follow { // the current prompt with some of what follows it
-			p.top = min(p.sel-p.h/3, len(p.lines)-p.h)
+			p.top = min(p.sel-p.view()/3, len(p.lines)-p.view())
 		}
 	}
-	p.top = min(max(p.top, 0), max(len(p.lines)-p.h, 0))
+	p.top = min(max(p.top, 0), max(len(p.lines)-p.view(), 0))
 }
 
 func (p *livePanel) draw() {
 	var out []string
-	for i := p.top; i < len(p.lines) && i < p.top+p.h; i++ {
+	h := p.view()
+	for i := p.top; i < len(p.lines) && i < p.top+h; i++ {
 		lead := " "
 		if i == p.sel && p.ids[i] != "" {
 			lead = pHere + "▌" + pReset
@@ -207,6 +247,12 @@ func (p *livePanel) draw() {
 			}
 		}
 		out = append(out, lead+p.lines[i])
+	}
+	if p.search {
+		for len(out) < p.h-1 {
+			out = append(out, "")
+		}
+		out = append(out, pBold+"/"+pReset+cutLeft(string(p.query), p.w-3)+pHere+"▏"+pReset)
 	}
 	s := safeLines(out)
 	if s == p.drawn {
@@ -252,8 +298,13 @@ func (p *livePanel) act(i int) {
 
 // key handles one key; false closes the pane.
 func (p *livePanel) key(k string) bool {
-	page := max(p.h-2, 1)
+	if p.search && p.searchKey(k) {
+		return true
+	}
+	page := max(p.view()-2, 1)
 	switch k {
+	case "/":
+		p.search, p.query, p.sel, p.top, p.follow = true, nil, 0, 0, false
 	case "q":
 		return false
 	case "j", "\x1b[B", "\x1bOB":
@@ -266,13 +317,13 @@ func (p *livePanel) key(k string) bool {
 		p.move(-page)
 	case "g", "\x1b[H":
 		p.move(-len(p.lines))
-		if p.sel < p.h { // and the headings above it
+		if p.sel < p.view() { // and the headings above it
 			p.top = 0
 		}
 	case "G", "\x1b[F":
 		p.move(len(p.lines))
 	case "\r", "\n":
-		if p.sel >= p.top && p.sel < p.top+p.h {
+		if p.sel >= p.top && p.sel < p.top+p.view() {
 			p.act(p.sel)
 		}
 	case "\x1b[I":
@@ -304,11 +355,11 @@ func (p *livePanel) mouse(k string) {
 		if b == 64 {
 			p.top = max(p.top-3, 0)
 		} else {
-			p.top = min(p.top+3, max(len(p.lines)-p.h, 0))
+			p.top = min(p.top+3, max(len(p.lines)-p.view(), 0))
 		}
-		if p.sel < p.top || p.sel >= p.top+p.h {
+		if p.sel < p.top || p.sel >= p.top+p.view() {
 			p.sel = -1
-			for i := p.top; i < len(p.ids) && i < p.top+p.h; i++ {
+			for i := p.top; i < len(p.ids) && i < p.top+p.view(); i++ {
 				if p.ids[i] != "" && (p.sel < 0 || b == 65) {
 					p.sel = i
 					if b == 64 {
@@ -359,4 +410,27 @@ func panelSignature(id string) string {
 	stamp(t)
 	stamp(filepath.Join(t, "nodes"))
 	return b.String()
+}
+
+// searchKey: typing in the search. It takes the key when it is text, a
+// deletion or Esc; moving keys and Enter go on to key.
+func (p *livePanel) searchKey(k string) bool {
+	switch {
+	case k == "\x1b":
+		p.search, p.query, p.sel, p.top, p.follow = false, nil, 0, 0, true
+	case k == "\x7f" || k == "\b":
+		if len(p.query) > 0 {
+			p.query = p.query[:len(p.query)-1]
+		}
+		p.sel, p.top = 0, 0
+	case k == "\x15": // ctrl-u: clear
+		p.query, p.sel, p.top = nil, 0, 0
+	case len([]rune(k)) == 1 && !isControl([]rune(k)[0]):
+		p.query = append(p.query, []rune(k)...)
+		p.sel, p.top = 0, 0
+	default:
+		return false
+	}
+	p.sig = "" // rebuild now
+	return true
 }

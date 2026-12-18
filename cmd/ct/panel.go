@@ -28,7 +28,12 @@ func cmdPanel(a *Args) {
 	}
 	w := max(a.Int("width", 40), 16)
 	h := max(a.Int("height", 40), 1)
-	for _, l := range panelLines(panelSession(a), w, h) {
+	id := panelSession(a)
+	if c := contextLine(id, w); c != "" && h > 1 {
+		fmt.Println(c)
+		h--
+	}
+	for _, l := range panelLines(id, w, h) {
 		text, _, _ := strings.Cut(l, "\x1f")
 		fmt.Println(text)
 	}
@@ -75,6 +80,28 @@ func panelAction(id, act string) string {
 	case "ch":
 		open := panelOpenChapters(id, nil)
 		setPanelChapter(id, parts[2], !open[parts[2]])
+	case "f", "l", "d":
+		key := parts[0] + "." + parts[2]
+		setPanelChapter(id, key, !panelOpenChapters(id, nil)[key])
+	case "o":
+		if f := listItem(id, parts[2], true); f != "" {
+			if err := openFilePopup(id, f); err != nil {
+				return "could not open the file's history: " + err.Error()
+			}
+		}
+	case "u":
+		if u := listItem(id, parts[2], false); u != "" {
+			if err := openURL(u); err != nil {
+				return "could not open the link: " + err.Error()
+			}
+		}
+	case "x": // a decision from another session of this repo: ct see there
+		other, pid, ok := strings.Cut(parts[2], ".")
+		if ok && isSession(other) && isNodeID(pid) && readConvo(other)["repo"] == readConvo(id)["repo"] {
+			if err := openSeePopup(other, pid); err != nil {
+				return "could not open ct see: " + err.Error()
+			}
+		}
 	case "p":
 		if err := openSeePopup(id, parts[2]); err != nil {
 			return "could not open ct see: " + err.Error()
@@ -125,7 +152,12 @@ func setPanelChapter(id, first string, open bool) {
 	data, _ := os.ReadFile(p)
 	var keep []string
 	for _, l := range strings.Split(string(data), "\n") {
-		if len(l) > 1 && l[1:] != first && exists[l[1:]] { // chapters that are gone are dropped
+		key := l[min(1, len(l)):]
+		if k, rest, ok := strings.Cut(key, "."); ok && (k == "f" || k == "l") {
+			key = rest // a chapter's files or links: kept while the chapter is
+		}
+		// chapters that are gone are dropped; the earlier-decisions fold stays
+		if len(l) > 1 && l[1:] != first && (exists[key] || key == "d.earlier") {
 			keep = append(keep, l)
 		}
 	}
@@ -259,7 +291,12 @@ func panelLines(id string, w, h int) []string {
 		case n.Status == "done":
 			mark, col = "✓ ", pDim
 		}
-		out := []string{tag(col+"  "+mark+cut(n.Title, w-5)+pReset, ref)}
+		line := "  " + mark + cut(n.Title, w-5)
+		if took := fmtTook(n.Extra["busy"]); took != "" {
+			line = "  " + mark + cut(n.Title, w-6-len(took))
+			line += strings.Repeat(" ", max(1, w-1-visible(line)-len(took))) + pDim + took
+		}
+		out := []string{tag(col+line+pReset, ref)}
 		if pid == current && n.Outcome != "" {
 			for _, l := range wrapText(n.Outcome, w-6, 4) {
 				out = append(out, tag(pDim+"    "+l+pReset, "p:"+id+":"+pid))
@@ -298,7 +335,12 @@ func panelLines(id string, w, h int) []string {
 	}
 	now := chaps[nowAt]
 	nowOpen := open[now.first]
-	build := func(olderN int, others bool, nowN, decN int) []string {
+	extras := map[string][]string{} // under each open chapter's header: files and links
+	for _, c := range chaps {
+		extras[c.first] = chapterExtras(id, g, c, open, w)
+	}
+	earlier := earlierLines(id, open, w)
+	build := func(early, others bool, olderN, nowN, decN int) []string {
 		var out []string
 		if len(wait) > 0 {
 			out = append(out, pBold+pWait+"Waiting for you"+pReset, "")
@@ -324,6 +366,7 @@ func panelLines(id string, w, h int) []string {
 			if i == nowAt {
 				out = append(out, header(c, nowOpen))
 				if nowOpen {
+					out = append(out, extras[c.first]...)
 					if nowN < len(c.ids) {
 						out = append(out, pDim+"  …"+pReset)
 					}
@@ -336,6 +379,7 @@ func panelLines(id string, w, h int) []string {
 			isOpen := others && open[c.first]
 			out = append(out, header(c, isOpen))
 			if isOpen {
+				out = append(out, extras[c.first]...)
 				for _, pid := range c.ids {
 					out = append(out, prompt(pid)...)
 				}
@@ -353,16 +397,22 @@ func panelLines(id string, w, h int) []string {
 				}
 			}
 		}
+		if early {
+			out = append(out, earlier...)
+		}
 		return out
 	}
 	olderN, others := len(chaps)-1, true
 	nowN, decN := len(now.ids), min(len(decs), 8)
-	out := build(olderN, others, nowN, decN)
+	early := len(earlier) > 0
+	out := build(early, others, olderN, nowN, decN)
 	if h <= 0 {
 		return out
 	}
 	for len(out) > h {
 		switch {
+		case early: // other sessions' decisions go first
+			early = false
 		case others:
 			others = false
 		case olderN > 2:
@@ -380,7 +430,7 @@ func panelLines(id string, w, h int) []string {
 		default:
 			return out[:h]
 		}
-		out = build(olderN, others, nowN, decN)
+		out = build(early, others, olderN, nowN, decN)
 	}
 	return out
 }

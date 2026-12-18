@@ -166,9 +166,22 @@ The [herdr-ct](https://github.com/Andree37/herdr-ct) plugin puts that pane on th
 with a Claude (its `andree37.ct.panel` action, `prefix+shift+b` in
 [herdr-setup](https://github.com/Andree37/herdr-setup)), and remembers whether it is shown.
 
+It is there to read, never to talk to Claude. Besides the chapters it shows:
+
+- **how full the context is**, on top: `context ▰▰▱▱▱▱▱▱ 26% 268k/1M` (yellow from 60%, red from 80%;
+  1M for Opus and Sonnet, 200k for Haiku, or `CT_CONTEXT_WINDOW`)
+- **how long each prompt kept Claude busy**, right of the prompt (`4m`): the time between its turn's
+  steps, with any quiet stretch (Claude waiting for you) counted as five minutes at most
+- **what each open chapter changed**: `✎ 11 files +2147 −19`; Enter lists the files, Enter on one
+  opens its history (lazygit filtered to it) in a popup
+- **what it linked to**: `↗ 3 links`; Enter lists them, Enter on one opens it in the browser
+- **what other sessions in this repo decided**, folded under "Decided before in this repo"; Enter on
+  one opens `ct see` in that session at that prompt
+
 In the pane: `j`/`k` (or arrows, the wheel) move, `g`/`G` top and bottom, `Enter` (or a second click)
 on a chapter opens or closes it, on a prompt or decision opens `ct see` at that prompt in a popup;
-`q` closes it. Until you move, it keeps Claude's current prompt in view. The chapters you open are
+`/` searches every prompt of the conversation (Claude's words and the decisions too; Esc leaves the
+search); `q` closes it. Until you move, it keeps Claude's current prompt in view. What you open is
 remembered in `~/.local/state/code-tree/sessions/<id>/panel`.
 
 ### One line in the tab bar: `ct line`

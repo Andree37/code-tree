@@ -114,9 +114,15 @@ type prompt struct {
 	uuid, parent string // parent: the uuid of the prompt this one follows ("" at the start)
 	at           time.Time
 	text, reply  string
-	edited       []string // files Claude wrote or edited in answer
-	decisions    []string // your answers to Claude's multiple-choice questions, as "question → answer"
+	edited       []string      // files Claude wrote or edited in answer
+	added, gone  int           // lines its edits added and removed
+	busy         time.Duration // how long Claude worked on it (see readPrompts)
+	last         time.Time     // the latest entry of its turn so far
+	decisions    []string      // your answers to Claude's multiple-choice questions, as "question → answer"
 }
+
+// busyGap: the most one quiet stretch of a turn counts toward its busy time.
+const busyGap = 5 * time.Minute
 
 // readPrompts pulls each human prompt out of a Claude Code transcript (JSONL),
 // with the prompt it follows, Claude's text reply and the files it edited.
@@ -152,6 +158,18 @@ func readPrompts(path string) []prompt {
 				ToolUseResult json.RawMessage `json:"toolUseResult"`
 			}
 			if json.Unmarshal(line, &l) == nil && !l.Sidechain {
+				// a turn's busy time: the gaps between its entries, each at most
+				// busyGap, so time Claude sat waiting for you hardly counts
+				work := l.Type == "assistant" || (l.Type == "user" && len(l.ToolUseResult) > 0)
+				if at, err := time.Parse(time.RFC3339Nano, l.Timestamp); err == nil && work && len(ps) > 0 {
+					p := &ps[len(ps)-1]
+					if !p.last.IsZero() && at.After(p.last) {
+						p.busy += min(at.Sub(p.last), busyGap)
+					}
+					if at.After(p.last) {
+						p.last = at
+					}
+				}
 				if l.UUID != "" {
 					p := l.Parent
 					if p == "" {
@@ -185,11 +203,12 @@ func readPrompts(path string) []prompt {
 				case l.Type == "user":
 					if t := userText(l.Message.Content); t != "" {
 						at, _ := time.Parse(time.RFC3339Nano, l.Timestamp)
-						ps = append(ps, prompt{uuid: l.UUID, parent: l.Parent, at: at, text: t})
+						ps = append(ps, prompt{uuid: l.UUID, parent: l.Parent, at: at, last: at, text: t})
 					}
 				case l.Type == "assistant" && len(ps) > 0:
-					text, edited := assistantParts(l.Message.Content)
+					text, edited, added, gone := assistantParts(l.Message.Content)
 					last := &ps[len(ps)-1]
+					last.added, last.gone = last.added+added, last.gone+gone
 					if text != "" {
 						last.reply = strings.TrimSpace(last.reply + "\n" + text)
 					}
@@ -300,7 +319,9 @@ func cleanPrompt(s string) string {
 var editTools = map[string]bool{"Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true}
 
 // assistantParts is an assistant message's text and the files its tools edited.
-func assistantParts(raw json.RawMessage) (string, []string) {
+// assistantParts: an assistant message's text, the files its edits touch, and
+// how many lines those edits add and remove (a Write adds all of its lines).
+func assistantParts(raw json.RawMessage) (string, []string, int, int) {
 	var parts []struct {
 		Type  string          `json:"type"`
 		Name  string          `json:"name"`
@@ -308,9 +329,10 @@ func assistantParts(raw json.RawMessage) (string, []string) {
 		Input json.RawMessage `json:"input"`
 	}
 	if json.Unmarshal(raw, &parts) != nil {
-		return "", nil
+		return "", nil, 0, 0
 	}
 	var text, files []string
+	added, gone := 0, 0
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
@@ -322,6 +344,14 @@ func assistantParts(raw json.RawMessage) (string, []string) {
 			var in struct {
 				FilePath     string `json:"file_path"`
 				NotebookPath string `json:"notebook_path"`
+				Old          string `json:"old_string"`
+				New          string `json:"new_string"`
+				Content      string `json:"content"`
+				Source       string `json:"new_source"`
+				Edits        []struct {
+					Old string `json:"old_string"`
+					New string `json:"new_string"`
+				} `json:"edits"`
 			}
 			if json.Unmarshal(p.Input, &in) == nil {
 				for _, f := range []string{in.FilePath, in.NotebookPath} {
@@ -329,10 +359,45 @@ func assistantParts(raw json.RawMessage) (string, []string) {
 						files = append(files, f)
 					}
 				}
+				a, g := lineDiff(in.Old, in.New)
+				added, gone = added+a+lineCount(in.Content)+lineCount(in.Source), gone+g
+				for _, e := range in.Edits {
+					a, g := lineDiff(e.Old, e.New)
+					added, gone = added+a, gone+g
+				}
 			}
 		}
 	}
-	return strings.Join(text, "\n"), files
+	return strings.Join(text, "\n"), files, added, gone
+}
+
+func lineCount(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
+}
+
+// lineDiff: lines an edit adds and removes, like a diff's +/- once the lines
+// both sides share (from the start and the end) are left out.
+func lineDiff(old, new string) (int, int) {
+	if old == "" && new == "" {
+		return 0, 0
+	}
+	split := func(t string) []string {
+		if t == "" {
+			return nil
+		}
+		return strings.Split(t, "\n")
+	}
+	a, b := split(old), split(new)
+	for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
+		a, b = a[1:], b[1:]
+	}
+	for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
+		a, b = a[:len(a)-1], b[:len(b)-1]
+	}
+	return len(b), len(a)
 }
 
 func clip(s string, n int, keepEnd bool) string {
@@ -553,6 +618,35 @@ func cmdTurn(a *Args) {
 			addChapter(id, nid, newChapter)
 		}
 	}
+	backfillTurns(tree, readPrompts(path))
+}
+
+// backfillTurns gives prompt nodes from before ct kept them their busy time
+// and line counts, from the transcript, once ("busy" 0: unknown).
+func backfillTurns(tree string, ps []prompt) {
+	release := lockTree(tree)
+	defer release()
+	g := load(tree)
+	byUUID := map[string]prompt{}
+	for _, p := range ps {
+		byUUID[p.uuid] = p
+	}
+	var changed []*Node
+	for _, nid := range g.IDs {
+		n := g.Nodes[nid]
+		p, ok := byUUID[n.Extra["uuid"]]
+		if !ok || n.Extra["busy"] != "" {
+			continue
+		}
+		n.Extra["busy"] = strconv.Itoa(int(p.busy.Seconds()))
+		if (p.added > 0 || p.gone > 0) && n.Extra["lines"] == "" {
+			n.Extra["lines"] = fmt.Sprintf("+%d -%d", p.added, p.gone)
+		}
+		changed = append(changed, n)
+	}
+	if len(changed) > 0 {
+		g.mutate(changed...)
+	}
 }
 
 // addPromptNode writes one prompt's node. last: it is the newest finished
@@ -588,6 +682,12 @@ func addPromptNode(id, tree string, p prompt, parent, title, answer, agent, root
 		if strings.IndexFunc(f, isControl) < 0 && !strings.Contains(f, ",") { // a list value is comma-separated
 			n.Touches = append(n.Touches, f)
 		}
+	}
+	if p.busy > 0 {
+		n.Extra["busy"] = strconv.Itoa(int(p.busy.Seconds()))
+	}
+	if p.added > 0 || p.gone > 0 {
+		n.Extra["lines"] = fmt.Sprintf("+%d -%d", p.added, p.gone)
 	}
 	for _, d := range p.decisions {
 		if !contains(n.Decisions, d) {
