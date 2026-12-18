@@ -1,15 +1,13 @@
 package main
 
 // `ct panel`: a short read of the conversation for a narrow side panel (the
-// right panel of herdr): what waits for you, the chapters, where Claude is
-// now with its last answer, and the latest decisions, in plain text with a
-// few SGR colors.
+// herdr-ct plugin's panel pane): what waits for you, the chapters, where Claude
+// is now with its last answer, and the latest decisions, with a few SGR colors.
 //
-// Each line may end with "\x1f" and an id that herdr sends back when you press
-// Enter on the line (HERDR_RIGHT_PANEL_ACTION): "ch:<first prompt>" opens or
-// closes a chapter, "p:<prompt>" opens `ct see` at that prompt in a popup. The
-// id of Claude's current prompt starts with "*", which tells herdr to keep that
-// line in view.
+// panelLines ends each line it can act on with "\x1f" and an id:
+// "ch:<session>:<first prompt>" opens or closes a chapter, "p:<session>:<prompt>"
+// opens `ct see` at that prompt in a popup. The id of Claude's current prompt
+// starts with "*", the line the live panel keeps in view.
 
 import (
 	"context"
@@ -17,40 +15,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
 
-// Run by herdr's right panel, it reads HERDR_RIGHT_PANEL_WIDTH, the focused
-// pane's Claude session (HERDR_ACTIVE_AGENT_SESSION_ID) and, when that pane
-// runs no Claude, the Claude of the focused tab (HERDR_ACTIVE_TAB_ID). There it
-// prints everything (the panel scrolls); --height fits it to that many lines.
+// Printed once it fits --height (default 40) and drops the line ids; with
+// --live it is a pane that redraws and acts on lines (panel_live.go).
 func cmdPanel(a *Args) {
-	env := func(k string, def int) int {
-		n, err := strconv.Atoi(os.Getenv(k))
-		if err != nil {
-			return def
-		}
-		return n
+	if a.Has("live") {
+		cmdPanelLive(a)
+		return
 	}
-	w := max(a.Int("width", env("HERDR_RIGHT_PANEL_WIDTH", 40)), 16)
-	h := 0 // everything
-	if a.Has("height") || os.Getenv("HERDR_RIGHT_PANEL_WIDTH") == "" {
-		h = max(a.Int("height", 40), 1)
-	}
-	id := panelSession(a)
-	var note string
-	if act := os.Getenv("HERDR_RIGHT_PANEL_ACTION"); act != "" && id != "" {
-		note = panelAction(id, act)
-	}
-	for _, l := range wrapText(note, w-1, 3) {
-		if l != "" {
-			fmt.Println(pWait + l + pReset)
-		}
-	}
-	for _, l := range panelLines(id, w, h) {
-		fmt.Println(l)
+	w := max(a.Int("width", 40), 16)
+	h := max(a.Int("height", 40), 1)
+	for _, l := range panelLines(panelSession(a), w, h) {
+		text, _, _ := strings.Cut(l, "\x1f")
+		fmt.Println(text)
 	}
 }
 
@@ -66,9 +46,6 @@ func isSession(id string) bool {
 func panelSession(a *Args) string {
 	if s := a.Get("session", ""); s != "" {
 		return pickSession(s)
-	}
-	if s := os.Getenv("HERDR_ACTIVE_AGENT_SESSION_ID"); isSession(s) {
-		return s
 	}
 	tab := a.Get("tab", os.Getenv("HERDR_ACTIVE_TAB_ID"))
 	if tab == "" {
@@ -91,7 +68,7 @@ func panelSession(a *Args) string {
 // nothing. It returns a note to show on top of the panel, if any.
 func panelAction(id, act string) string {
 	parts := strings.Split(act, ":")
-	if len(parts) != 3 || parts[1] != id || !isNodeID(parts[2]) {
+	if !isSession(id) || len(parts) != 3 || parts[1] != id || !isNodeID(parts[2]) {
 		return ""
 	}
 	switch parts[0] {
@@ -204,7 +181,7 @@ func panelChapters(id string, g *Graph) []panelChapter {
 	chs, _ := readChapters(id)
 	titles := map[string]string{}
 	for _, c := range chs {
-		titles[c.first] = c.title
+		titles[c.first] = clean(c.title) // written by a model: never raw to a terminal, nor a \x1f into an id
 	}
 	var chaps []panelChapter
 	for _, r := range treeRows(g, nil) {

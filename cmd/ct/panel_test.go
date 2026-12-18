@@ -44,27 +44,18 @@ func TestPanel(t *testing.T) {
 	}
 }
 
-// Run by herdr, the panel picks the session from the focused pane's agent,
-// falls back to the tab, prints everything (herdr scrolls it) and tags each
-// line with an id for Enter; Claude's current prompt is the anchor.
-func TestPanelFromHerdrEnv(t *testing.T) {
+// Printed, the panel fits the height and carries no line ids.
+func TestPanelPrint(t *testing.T) {
 	paneWithTree(t)
-	env := []string{"CT_HOME=" + os.Getenv("CT_HOME"), "HERDR_ACTIVE_AGENT_SESSION_ID=s1",
-		"HERDR_RIGHT_PANEL_WIDTH=30", "HERDR_RIGHT_PANEL_HEIGHT=5"}
-	out := mustCT(t, t.TempDir(), env, "panel")
-	lines := strings.Split(out, "\n")
-	if len(lines) <= 5 || !strings.Contains(out, "Waiting for you") {
-		t.Fatalf("under herdr the panel is not cut to the height:\n%s", out)
+	env := []string{"CT_HOME=" + os.Getenv("CT_HOME"), "IC_HOME=" + t.TempDir()}
+	out := strings.TrimRight(mustCT(t, t.TempDir(), env, "panel", "--session", "s1", "--width", "30", "--height", "5"), "\n")
+	if n := len(strings.Split(out, "\n")); n > 5 || !strings.Contains(out, "Waiting for you") || strings.Contains(out, "\x1f") {
+		t.Fatalf("%d lines:\n%q", n, out)
 	}
-	cur := readConvo("s1")["current"]
-	if !strings.Contains(out, "\x1f*p:s1:"+cur) || !strings.Contains(out, "\x1fch:s1:p001") {
-		t.Fatalf("ids missing (current %s):\n%q", cur, out)
-	}
-	// an id that is not a session (or a path) is ignored, not followed
-	env[1] = "HERDR_ACTIVE_AGENT_SESSION_ID=" + filepath.Join("..", "s1")
-	env = append(env, "HERDR_ACTIVE_TAB_ID=nope", "IC_HOME="+t.TempDir())
+	// a tab that is not herdr's is no session
+	env = append(env, "HERDR_ACTIVE_TAB_ID=nope")
 	if out := mustCT(t, t.TempDir(), env, "panel"); !strings.Contains(out, "No Claude in this tab") {
-		t.Fatalf("bad id should not resolve:\n%s", out)
+		t.Fatalf("bad tab should not resolve:\n%s", out)
 	}
 }
 
@@ -83,20 +74,19 @@ func TestPanelActions(t *testing.T) {
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > "+argsFile+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	env := []string{"CT_HOME=" + os.Getenv("CT_HOME"), "HERDR_ACTIVE_AGENT_SESSION_ID=s1",
-		"HERDR_RIGHT_PANEL_WIDTH=40", "HERDR_BIN_PATH=" + bin}
-	out := mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=ch:s1:p001"), "panel")
+	t.Setenv("HERDR_BIN_PATH", bin)
+	panelAction("s1", "ch:s1:p001")
 	if open := panelOpenChapters("s1", nil); !open["p001"] || !open["p003"] {
 		t.Fatalf("ch:p001 should open Part one: %v", open)
 	}
-	if !strings.Contains(stripSGR(out), "▾ Part one") {
-		t.Fatalf("the output already shows it open:\n%s", stripSGR(out))
+	if !strings.Contains(stripSGR(strings.Join(panelLines("s1", 40, 0), "\n")), "▾ Part one") {
+		t.Fatal("the panel shows it open")
 	}
-	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=ch:s1:p003"), "panel")
+	panelAction("s1", "ch:s1:p003")
 	if open := panelOpenChapters("s1", nil); open["p003"] {
 		t.Fatalf("ch:p003 should close the last chapter: %v", open)
 	}
-	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=p:s1:p002"), "panel")
+	panelAction("s1", "p:s1:p002")
 	got, _ := os.ReadFile(argsFile)
 	for _, want := range []string{"plugin\npane\nopen", "--plugin\nandree37.ct", "--placement\npopup", "CT_SEE_SESSION=s1", "CT_SEE_AT=p002"} {
 		if !strings.Contains(string(got), want) {
@@ -106,18 +96,17 @@ func TestPanelActions(t *testing.T) {
 	// ids are never paths, and an id from another session does nothing
 	for _, act := range []string{"p:s1:../x", "p:s1:..", "p:other:p002", "p:p002"} {
 		_ = os.Remove(argsFile)
-		mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION="+act), "panel")
+		panelAction("s1", act)
 		if _, err := os.Stat(argsFile); err == nil {
 			t.Fatalf("%s must not open anything", act)
 		}
 	}
-	// a popup that fails says so on top of the panel
+	// a popup that fails says so
 	fail := filepath.Join(t.TempDir(), "herdr")
 	_ = os.WriteFile(fail, []byte("#!/bin/sh\necho 'plugin andree37.ct is not installed' >&2\nexit 1\n"), 0o755)
-	env[len(env)-1] = "HERDR_BIN_PATH=" + fail
-	out = mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=p:s1:p002"), "panel")
-	if !strings.Contains(strings.Join(strings.Fields(stripSGR(out)), " "), "could not open ct see: plugin andree37.ct is not installed") {
-		t.Fatalf("popup failure not shown:\n%s", out)
+	t.Setenv("HERDR_BIN_PATH", fail)
+	if note := panelAction("s1", "p:s1:p002"); note != "could not open ct see: plugin andree37.ct is not installed" {
+		t.Fatalf("popup failure: %q", note)
 	}
 }
 
@@ -149,9 +138,7 @@ func TestPanelSessionIDs(t *testing.T) {
 			t.Fatalf("%q taken as a session", bad)
 		}
 	}
-	env := []string{"CT_HOME=" + os.Getenv("CT_HOME"), "HERDR_ACTIVE_AGENT_SESSION_ID=..",
-		"HERDR_RIGHT_PANEL_WIDTH=30", "HERDR_RIGHT_PANEL_ACTION=ch:..:zz", "IC_HOME=" + t.TempDir()}
-	mustCT(t, t.TempDir(), env, "panel")
+	panelAction("..", "ch:..:zz")
 	if _, err := os.Stat(filepath.Join(os.Getenv("CT_HOME"), "panel")); err == nil {
 		t.Fatal("wrote a panel file into CT_HOME")
 	}
@@ -208,14 +195,12 @@ func TestLine(t *testing.T) {
 
 func TestLineNeedsAHerdrTabOrSession(t *testing.T) {
 	paneWithTree(t)
-	t.Setenv("HERDR_ACTIVE_AGENT_SESSION_ID", "")
 	t.Setenv("HERDR_ACTIVE_TAB_ID", "")
 	t.Setenv("HERDR_TAB_ID", "")
 	if got := lineSession(&Args{}); got != "" {
 		t.Fatalf("no tab, no session: no guess, got %q", got)
 	}
-	t.Setenv("HERDR_ACTIVE_AGENT_SESSION_ID", "s1")
-	if got := lineSession(&Args{}); got != "s1" {
-		t.Fatalf("session from herdr: got %q", got)
+	if got := lineSession(&Args{flags: map[string][]string{"session": {"s1"}}}); got != "s1" {
+		t.Fatalf("session given: got %q", got)
 	}
 }

@@ -157,23 +157,18 @@ for you, has decisions or edited files; `/` searches. It is plain text under
 
 ### Always beside your panes: `ct panel`
 
-`ct panel` prints a short read of the conversation for a narrow side panel: what waits for you, the
-earlier chapters folded to one line each, the chapter Claude is in with its last answer, and the latest
-decisions, fitted to `--width` and `--height`. The [herdr fork](https://github.com/Andree37/herdr)
-draws it natively on the right of your panes (`prefix+shift+b`), for the Claude in the focused pane:
+`ct panel` is a short read of the conversation for a narrow side panel: what waits for you, the earlier
+chapters folded to one line each, the chapter Claude is in with its last answer, and the latest
+decisions. `ct panel --width 40 --height 30` prints it once; `ct panel --live` runs it as a pane that
+redraws as the conversation moves, for the Claude in its herdr tab.
 
-```toml
-# ~/.config/herdr/config.toml
-[ui]
-right_panel_command = "ct panel"
-```
+The [herdr-ct](https://github.com/Andree37/herdr-ct) plugin puts that pane on the right of every tab
+with a Claude (its `andree37.ct.panel` action, `prefix+shift+b` in
+[herdr-setup](https://github.com/Andree37/herdr-setup)), and remembers whether it is shown.
 
-herdr runs it only while the panel is open and passes the focused pane's Claude session and the panel's
-size in the environment, so `ct panel` needs no flags there.
-
-Click the panel (or press `prefix+shift+b` again) to focus it: `j`/`k` move, `Enter` on a chapter
-opens or closes it, `Enter` on a prompt opens `ct see` at that prompt in a popup (through the
-herdr-ct plugin), `Esc` gives keys back. Drag its left edge to resize it. The chapters you open are
+In the pane: `j`/`k` (or arrows, the wheel) move, `g`/`G` top and bottom, `Enter` (or a second click)
+on a chapter opens or closes it, on a prompt or decision opens `ct see` at that prompt in a popup;
+`q` closes it. Until you move, it keeps Claude's current prompt in view. The chapters you open are
 remembered in `~/.local/state/code-tree/sessions/<id>/panel`.
 
 ### One line in the tab bar: `ct line`
@@ -186,16 +181,13 @@ next to intercom's unread count:
 [[ui.tab_bar_right]]
 type = "command"
 command = "ct line --width 60"
-interval_seconds = 3
+interval_seconds = 2
 
 [[ui.tab_bar_right]]
 type = "command"
 command = "ic unread"
 interval_seconds = 5
 ```
-
-The herdr fork also passes the focused pane's Claude session to these commands and reruns them as soon
-as focus moves or that session changes.
 
 ## Keeping up with the code
 

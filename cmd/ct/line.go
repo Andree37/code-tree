@@ -17,15 +17,12 @@ func cmdLine(a *Args) {
 	}
 }
 
-// lineSession: the session given, else the focused pane's (herdr passes it),
-// else the live Claude of the herdr tab. Never a guess: with none of these,
+// lineSession: the session given, else the live Claude of the focused herdr
+// tab (HERDR_ACTIVE_TAB_ID, which herdr gives tab bar commands). Never a guess: with none of these,
 // or when the tab's Claude has ended, there is no line.
 func lineSession(a *Args) string {
 	if s := a.Get("session", ""); s != "" {
 		return pickSession(s)
-	}
-	if s := os.Getenv("HERDR_ACTIVE_AGENT_SESSION_ID"); isSession(s) {
-		return s
 	}
 	tab := a.Get("tab", os.Getenv("HERDR_ACTIVE_TAB_ID"))
 	if tab == "" {
