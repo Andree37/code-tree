@@ -33,8 +33,9 @@ func TestPanel(t *testing.T) {
 			t.Fatalf("height %d: %d lines", h, len(lines))
 		}
 		for _, l := range lines {
-			if visible(stripSGR(l)) > 30 {
-				t.Fatalf("width 30: %q", stripSGR(l))
+			text, _, _ := strings.Cut(stripSGR(l), "\x1f") // the id is not drawn
+			if visible(text) > 30 {
+				t.Fatalf("width 30: %q", text)
 			}
 		}
 	}
@@ -44,20 +45,81 @@ func TestPanel(t *testing.T) {
 }
 
 // Run by herdr, the panel picks the session from the focused pane's agent,
-// falls back to the tab, and takes its size from the environment.
+// falls back to the tab, prints everything (herdr scrolls it) and tags each
+// line with an id for Enter; Claude's current prompt is the anchor.
 func TestPanelFromHerdrEnv(t *testing.T) {
 	paneWithTree(t)
 	env := []string{"CT_HOME=" + os.Getenv("CT_HOME"), "HERDR_ACTIVE_AGENT_SESSION_ID=s1",
 		"HERDR_RIGHT_PANEL_WIDTH=30", "HERDR_RIGHT_PANEL_HEIGHT=5"}
 	out := mustCT(t, t.TempDir(), env, "panel")
-	if lines := strings.Split(strings.TrimRight(out, "\n"), "\n"); len(lines) != 5 || !strings.Contains(out, "Waiting for you") {
-		t.Fatalf("panel from env:\n%s", out)
+	lines := strings.Split(out, "\n")
+	if len(lines) <= 5 || !strings.Contains(out, "Waiting for you") {
+		t.Fatalf("under herdr the panel is not cut to the height:\n%s", out)
+	}
+	cur := readConvo("s1")["current"]
+	if !strings.Contains(out, "\x1f*p:"+cur) || !strings.Contains(out, "\x1fch:p001") {
+		t.Fatalf("ids missing (current %s):\n%q", cur, out)
 	}
 	// an id that is not a session (or a path) is ignored, not followed
 	env[1] = "HERDR_ACTIVE_AGENT_SESSION_ID=" + filepath.Join("..", "s1")
 	env = append(env, "HERDR_ACTIVE_TAB_ID=nope", "IC_HOME="+t.TempDir())
 	if out := mustCT(t, t.TempDir(), env, "panel"); !strings.Contains(out, "No Claude in this tab") {
 		t.Fatalf("bad id should not resolve:\n%s", out)
+	}
+}
+
+// Enter on a chapter opens or closes it; Enter on a prompt opens ct see there
+// in a herdr popup.
+func TestPanelActions(t *testing.T) {
+	paneWithTree(t)
+	_ = os.Remove(filepath.Join(sessionDir("s1"), "chapters"))
+	writeChapters("s1", []chapter{{first: "p001", title: "Part one"}, {first: "p003", title: "Part two"}})
+	open := panelOpenChapters("s1", nil)
+	if open["p001"] || !open["p003"] {
+		t.Fatalf("only the chapter Claude is in starts open: %v", open)
+	}
+	bin := filepath.Join(t.TempDir(), "herdr")
+	argsFile := filepath.Join(t.TempDir(), "args")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > "+argsFile+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"CT_HOME=" + os.Getenv("CT_HOME"), "HERDR_ACTIVE_AGENT_SESSION_ID=s1",
+		"HERDR_RIGHT_PANEL_WIDTH=40", "HERDR_BIN_PATH=" + bin}
+	out := mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=ch:p001"), "panel")
+	if open := panelOpenChapters("s1", nil); !open["p001"] || !open["p003"] {
+		t.Fatalf("ch:p001 should open Part one: %v", open)
+	}
+	if !strings.Contains(stripSGR(out), "▾ Part one") {
+		t.Fatalf("the output already shows it open:\n%s", stripSGR(out))
+	}
+	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=ch:p003"), "panel")
+	if open := panelOpenChapters("s1", nil); open["p003"] {
+		t.Fatalf("ch:p003 should close the last chapter: %v", open)
+	}
+	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=p:p002"), "panel")
+	got, _ := os.ReadFile(argsFile)
+	for _, want := range []string{"plugin\npane\nopen", "--plugin\nandree37.ct", "--placement\npopup", "CT_SEE_SESSION=s1", "CT_SEE_AT=p002"} {
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("popup call misses %q:\n%s", want, got)
+		}
+	}
+	// ids are never paths
+	_ = os.Remove(argsFile)
+	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=p:../x"), "panel")
+	if _, err := os.Stat(argsFile); err == nil {
+		t.Fatal("p:../x must not open anything")
+	}
+}
+
+// ct see --at opens on that prompt, inside its chapter.
+func TestSeeAt(t *testing.T) {
+	s := paneWithTree(t)
+	writeChapters("s1", []chapter{{first: "p001", title: "Part one"}, {first: "p003", title: "Part two"}})
+	s.open = nil
+	s.layout()
+	s.goTo("p002")
+	if s.sel != "p002" || s.index("p002") < 0 {
+		t.Fatalf("goTo: sel %s, rows %v", s.sel, s.rows)
 	}
 }
 

@@ -173,7 +173,7 @@ func init() {
 		{"chat", "ID [MESSAGE]", "talk to the chat agent about a node (no message: print the chat)", []flagSpec{fBy}, cmdChat},
 		{"talk", "ID TEXT", "message the agent on a node (its owner, else the agent in this herdr tab) via intercom", []flagSpec{{"to", "", true, "recipient: intercom name, tab, pane:<id>"}, fBy}, cmdTalk},
 		{"work", "ID", "ask the agent in this tab (or --to) to work on a node now", []flagSpec{{"to", "", true, "recipient: intercom name, tab, pane:<id>"}, fBy}, cmdWork},
-		{"see", "", "the conversation tree of the Claude in this herdr tab: every prompt is a card", []flagSpec{{"session", "", true, "follow this session (id, prefix or intercom name)"}}, cmdSee},
+		{"see", "", "the conversation tree of the Claude in this herdr tab: every prompt is a card", []flagSpec{{"session", "", true, "follow this session (id, prefix or intercom name)"}, {"at", "", true, "start on this prompt (e.g. p012)"}}, cmdSee},
 		{"panel", "", "a short read of this tab's conversation for a side panel (herdr's right panel)", []flagSpec{
 			{"session", "", true, "session id"}, {"tab", "", true, "herdr tab id (default: $HERDR_TAB_ID)"},
 			{"width", "", true, "columns"}, {"height", "", true, "rows"}}, cmdPanel},

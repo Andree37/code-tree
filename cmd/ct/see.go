@@ -102,6 +102,7 @@ func cmdSee(a *Args) {
 	in := newPaneInput()
 	s.size()
 	s.reload()
+	s.goTo(a.Get("at", ""))
 	s.render()
 	for {
 		select {
@@ -131,6 +132,21 @@ func cmdSee(a *Args) {
 		}
 		s.render()
 	}
+}
+
+// goTo selects a prompt and opens its chapter (`ct see --at p012`).
+func (s *seer) goTo(id string) {
+	if id == "" || s.g == nil || s.g.Nodes[id] == nil {
+		return
+	}
+	if k := s.chapterOf(id); k != "" {
+		if s.open == nil {
+			s.open = map[string]bool{}
+		}
+		s.open[k] = true
+	}
+	s.sel = id
+	s.layout()
 }
 
 // pickSession: the given one, else the Claude session in this herdr tab, else

@@ -171,6 +171,11 @@ right_panel_command = "ct panel"
 herdr runs it only while the panel is open and passes the focused pane's Claude session and the panel's
 size in the environment, so `ct panel` needs no flags there.
 
+Click the panel (or press `prefix+shift+b` again) to focus it: `j`/`k` move, `Enter` on a chapter
+opens or closes it, `Enter` on a prompt opens `ct see` at that prompt in a popup (through the
+herdr-ct plugin), `Esc` gives keys back. Drag its left edge to resize it. The chapters you open are
+remembered in `~/.local/state/code-tree/sessions/<id>/panel`.
+
 ## Keeping up with the code
 
 The tree never touches your code repo: no hooks, no commit trailers, no files in it. It only reads git
