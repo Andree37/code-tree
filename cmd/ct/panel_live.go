@@ -49,13 +49,6 @@ type livePanel struct {
 	search  bool   // typing a search
 	query   []rune
 	drawn   string
-
-	// Another view in the same pane (ct away): its lines (each may end with
-	// "\x1f" and an id) and a signature that changes with them, and what Enter
-	// does with an id (true closes the pane).
-	source  func(w int) (lines []string, sig string)
-	onAct   func(id string) bool
-	closing bool
 }
 
 func cmdPanelLive(a *Args) {
@@ -164,10 +157,6 @@ func (p *livePanel) current() string {
 }
 
 func (p *livePanel) reload() {
-	if p.source != nil {
-		p.reloadSource()
-		return
-	}
 	id := p.current()
 	if id != p.session {
 		p.session, p.sel, p.top, p.follow = id, 0, 0, true
@@ -225,30 +214,6 @@ func (p *livePanel) reload() {
 		p.sel = p.anchor
 	}
 	p.clamp(p.follow)
-}
-
-// reloadSource: the lines of another view (p.source), rebuilt when its
-// signature changes; the cursor starts on the first line it can act on.
-func (p *livePanel) reloadSource() {
-	src, sig := p.source(p.w - 1)
-	sig = fmt.Sprintf("%d|%s", p.w, sig)
-	if sig == p.sig {
-		p.clamp(false)
-		return
-	}
-	first := p.sig == ""
-	p.sig = sig
-	p.lines, p.ids = nil, nil
-	for _, l := range src {
-		text, ref, _ := strings.Cut(l, "\x1f")
-		p.lines, p.ids = append(p.lines, text), append(p.ids, ref)
-	}
-	if first || p.sel >= len(p.ids) || p.ids[p.sel] == "" {
-		p.sel = -1
-		p.move(1)
-		p.top = 0
-	}
-	p.clamp(true)
 }
 
 // view: the rows that show lines (the search prompt takes the last one).
@@ -331,10 +296,6 @@ func (p *livePanel) act(i int) {
 	if i < 0 || i >= len(p.ids) || p.ids[i] == "" {
 		return
 	}
-	if p.onAct != nil {
-		p.closing = p.onAct(p.ids[i])
-		return
-	}
 	if p.session == "" {
 		return
 	}
@@ -351,15 +312,9 @@ func (p *livePanel) key(k string) bool {
 	page := max(p.view()-2, 1)
 	switch k {
 	case "/":
-		if p.source == nil {
-			p.search, p.query, p.sel, p.top, p.follow = true, nil, 0, 0, false
-		}
+		p.search, p.query, p.sel, p.top, p.follow = true, nil, 0, 0, false
 	case "q":
 		return false
-	case "\x1b": // a popup view closes with Esc too
-		if p.source != nil {
-			return false
-		}
 	case "j", "\x1b[B", "\x1bOB":
 		p.move(1)
 	case "k", "\x1b[A", "\x1bOA":
@@ -388,7 +343,7 @@ func (p *livePanel) key(k string) bool {
 			p.mouse(k)
 		}
 	}
-	return !p.closing
+	return true
 }
 
 // mouse: "\x1b[<button;col;rowM" (press) or "...m" (release).

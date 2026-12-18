@@ -163,7 +163,7 @@ decisions. `ct panel --width 40 --height 30` prints it once; `ct panel --live` r
 redraws as the conversation moves, for the Claude in its herdr tab.
 
 The [herdr-ct](https://github.com/Andree37/herdr-ct) plugin puts that pane on the right of every tab
-with a Claude (its `andree37.ct.panel` action, `prefix+shift+b` in
+with a Claude (its `andree37.ct.panel` action, `prefix+m` in
 [herdr-setup](https://github.com/Andree37/herdr-setup)), and remembers whether it is shown.
 
 It is there to read, never to talk to Claude. Besides the chapters it shows:
