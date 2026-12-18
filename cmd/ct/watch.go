@@ -100,7 +100,12 @@ func cmdWatch(a *Args) {
 				return
 			}
 		case s := <-sigs:
-			if s != syscall.SIGWINCH {
+			if s == syscall.SIGTSTP {
+				suspend(func() {
+					fmt.Print("\x1b[?2004l\x1b[?25h\x1b[?1049l")
+					stty(w.stty)
+				}, w.setup)
+			} else if s != syscall.SIGWINCH {
 				return
 			}
 			w.size()

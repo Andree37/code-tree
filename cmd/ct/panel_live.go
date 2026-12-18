@@ -54,13 +54,19 @@ func cmdPanelLive(a *Args) {
 		die("ct panel --live needs a terminal")
 	}
 	p := &livePanel{fixed: a.Get("session", ""), follow: true, focused: true, anchor: -1, clicked: -1}
-	stty("-icanon", "-echo", "min", "1")
-	// the title the herdr-ct plugin finds its panels by; alternate screen, no
-	// cursor, mouse clicks and wheel (SGR), focus reports
-	fmt.Print("\x1b]2;" + livePanelTitle + "\x07\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?1004h")
-	defer func() {
+	enter := func() {
+		stty("-icanon", "-echo", "min", "1")
+		// the title the herdr-ct plugin finds its panels by; alternate screen, no
+		// cursor, mouse clicks and wheel (SGR), focus reports
+		fmt.Print("\x1b]2;" + livePanelTitle + "\x07\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?1004h")
+	}
+	leave := func() {
 		fmt.Print("\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
 		stty(strings.TrimSpace(string(saved)))
+	}
+	enter()
+	defer func() {
+		leave()
 		flushInput(os.Stdin.Fd())
 	}()
 
@@ -99,7 +105,9 @@ func cmdPanelLive(a *Args) {
 				return
 			}
 		case sg := <-sigs:
-			if sg != syscall.SIGWINCH {
+			if sg == syscall.SIGTSTP {
+				suspend(leave, enter)
+			} else if sg != syscall.SIGWINCH {
 				return
 			}
 			p.size()

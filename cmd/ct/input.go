@@ -368,7 +368,25 @@ func safeLines(lines []string) string {
 
 // paneSignals end a pane cleanly (screen and terminal restored). SIGQUIT
 // (ctrl-\) is among them: Go's default for it exits without restoring.
-var paneSignals = []os.Signal{syscall.SIGWINCH, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
+// SIGWINCH resizes and SIGTSTP (ctrl-z) goes to suspend.
+var paneSignals = []os.Signal{syscall.SIGWINCH, syscall.SIGTSTP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
+
+// suspend handles ctrl-z in a pane. Inside herdr nothing could bring a
+// stopped pane back (it runs with no shell), so ctrl-z does nothing there. In
+// a terminal the pane hands the screen back (leave), stops like any job, and
+// takes the terminal again (enter) when the shell resumes it with fg.
+func suspend(leave, enter func()) {
+	if insideHerdr() {
+		return
+	}
+	leave()
+	_ = syscall.Kill(os.Getpid(), syscall.SIGSTOP)
+	enter()
+}
+
+func insideHerdr() bool {
+	return os.Getenv("HERDR_ENV") != "" || os.Getenv("HERDR_PANE_ID") != ""
+}
 
 // textWidth is how many columns s takes on screen.
 func textWidth(s string) int {

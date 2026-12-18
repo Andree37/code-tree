@@ -70,15 +70,21 @@ func cmdSee(a *Args) {
 	}
 	s := &seer{session: id, auto: a.Get("session", "") == "", stty: strings.TrimSpace(string(saved)),
 		results: make(chan string, 8), folded: map[string]bool{}}
-	stty("-icanon", "-echo", "min", "1")
-	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?2004h") // alternate screen, no cursor, bracketed paste
+	enter := func() {
+		stty("-icanon", "-echo", "min", "1")
+		fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?2004h") // alternate screen, no cursor, bracketed paste
+	}
+	leave := func() {
+		fmt.Print("\x1b[?2004l\x1b[?25h\x1b[?1049l")
+		stty(s.stty)
+	}
+	enter()
 	defer func() {
 		waitChildren(5 * time.Second) // a message being sent finishes first
 		if s.serve != nil && s.serve.Process != nil {
 			_ = s.serve.Process.Kill()
 		}
-		fmt.Print("\x1b[?2004l\x1b[?25h\x1b[?1049l")
-		stty(s.stty)
+		leave()
 		flushInput(os.Stdin.Fd()) // keys typed for the pane never reach the shell
 	}()
 
@@ -118,7 +124,9 @@ func cmdSee(a *Args) {
 				return
 			}
 		case sg := <-sigs:
-			if sg != syscall.SIGWINCH {
+			if sg == syscall.SIGTSTP {
+				suspend(leave, enter)
+			} else if sg != syscall.SIGWINCH {
 				return
 			}
 			s.size()
