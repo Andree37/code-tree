@@ -40,58 +40,95 @@ func cmdPanel(a *Args) {
 		h = max(a.Int("height", 40), 1)
 	}
 	id := panelSession(a)
+	var note string
 	if act := os.Getenv("HERDR_RIGHT_PANEL_ACTION"); act != "" && id != "" {
-		panelAction(id, act)
+		note = panelAction(id, act)
+	}
+	for _, l := range wrapText(note, w-1, 3) {
+		if l != "" {
+			fmt.Println(pWait + l + pReset)
+		}
 	}
 	for _, l := range panelLines(id, w, h) {
 		fmt.Println(l)
 	}
 }
 
+// isSession: a plain id (never ".", ".." or a path) with a conversation tree.
+func isSession(id string) bool {
+	if id == "" || id == "." || id == ".." || filepath.Base(id) != id {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(sessionDir(id), "convo"))
+	return err == nil
+}
+
 func panelSession(a *Args) string {
 	if s := a.Get("session", ""); s != "" {
 		return pickSession(s)
 	}
-	if s := os.Getenv("HERDR_ACTIVE_AGENT_SESSION_ID"); s != "" && filepath.Base(s) == s {
-		if _, err := os.Stat(sessionDir(s)); err == nil {
-			return s
-		}
+	if s := os.Getenv("HERDR_ACTIVE_AGENT_SESSION_ID"); isSession(s) {
+		return s
 	}
 	tab := a.Get("tab", os.Getenv("HERDR_ACTIVE_TAB_ID"))
 	if tab == "" {
 		tab = os.Getenv("HERDR_TAB_ID")
 	}
+	id := ""
 	if tab != "" {
-		id, _ := tabSession(tab)
-		return id
+		id, _ = tabSession(tab)
+	} else {
+		id = pickSession("")
 	}
-	return pickSession("")
+	if !isSession(id) { // a Claude without a conversation tree yet: nothing to show
+		return ""
+	}
+	return id
 }
 
-// panelAction acts on the id of the line Enter was pressed on.
-func panelAction(id, act string) {
-	kind, arg, _ := strings.Cut(act, ":")
-	if arg == "" || filepath.Base(arg) != arg {
-		return
+// panelAction acts on the id of the line Enter was pressed on: kind:session:node.
+// An id from another session (focus moved before the panel refreshed) does
+// nothing. It returns a note to show on top of the panel, if any.
+func panelAction(id, act string) string {
+	parts := strings.Split(act, ":")
+	if len(parts) != 3 || parts[1] != id || !isNodeID(parts[2]) {
+		return ""
 	}
-	switch kind {
+	switch parts[0] {
 	case "ch":
 		open := panelOpenChapters(id, nil)
-		setPanelChapter(id, arg, !open[arg])
+		setPanelChapter(id, parts[2], !open[parts[2]])
 	case "p":
-		openSeePopup(id, arg)
+		if err := openSeePopup(id, parts[2]); err != nil {
+			return "could not open ct see: " + err.Error()
+		}
 	}
+	return ""
 }
 
-// panelOpenChapters: which chapters are open. The chapter Claude is in is open
-// unless you closed it; the others are closed unless you opened them.
+func isNodeID(s string) bool {
+	return s != "" && s != "." && s != ".." && filepath.Base(s) == s && !strings.ContainsAny(s, ":\x1f")
+}
+
+// panelOpenChapters: which chapters are open. The chapter holding Claude's
+// current prompt is open unless you closed it; the others are closed unless
+// you opened them.
 func panelOpenChapters(id string, chaps []panelChapter) map[string]bool {
 	open := map[string]bool{}
 	if len(chaps) == 0 {
 		chaps = panelChapters(id, load(sessionTree(id)))
 	}
-	if len(chaps) > 0 {
-		open[chaps[len(chaps)-1].first] = true
+	if len(chaps) > 0 { // the chapter holding Claude's current prompt (else the last)
+		now := chaps[len(chaps)-1].first
+		cur := readConvo(id)["current"]
+		for _, c := range chaps {
+			for _, pid := range c.ids {
+				if pid == cur {
+					now = c.first
+				}
+			}
+		}
+		open[now] = true
 	}
 	data, _ := os.ReadFile(filepath.Join(sessionDir(id), "panel"))
 	for _, l := range strings.Split(string(data), "\n") {
@@ -104,10 +141,14 @@ func panelOpenChapters(id string, chaps []panelChapter) map[string]bool {
 
 func setPanelChapter(id, first string, open bool) {
 	p := filepath.Join(sessionDir(id), "panel")
+	exists := map[string]bool{}
+	for _, c := range panelChapters(id, load(sessionTree(id))) {
+		exists[c.first] = true
+	}
 	data, _ := os.ReadFile(p)
 	var keep []string
 	for _, l := range strings.Split(string(data), "\n") {
-		if l != "" && l[1:] != first {
+		if len(l) > 1 && l[1:] != first && exists[l[1:]] { // chapters that are gone are dropped
 			keep = append(keep, l)
 		}
 	}
@@ -116,12 +157,12 @@ func setPanelChapter(id, first string, open bool) {
 		mark = "+"
 	}
 	keep = append(keep, mark+first)
-	_ = os.WriteFile(p, []byte(strings.Join(keep, "\n")+"\n"), 0o644)
+	_ = writeAtomic(p, []byte(strings.Join(keep, "\n")+"\n"))
 }
 
 // openSeePopup opens `ct see` at a prompt in a herdr popup, through the
 // herdr-ct plugin's tree pane.
-func openSeePopup(id, prompt string) {
+func openSeePopup(id, prompt string) error {
 	bin := os.Getenv("HERDR_BIN_PATH")
 	if bin == "" {
 		bin = "herdr"
@@ -131,7 +172,18 @@ func openSeePopup(id, prompt string) {
 	cmd := exec.CommandContext(ctx, bin, "plugin", "pane", "open", "--plugin", "andree37.ct",
 		"--entrypoint", "tree", "--placement", "popup", "--width", "90%", "--height", "90%",
 		"--env", "CT_SEE_SESSION="+id, "--env", "CT_SEE_AT="+prompt, "--focus")
-	_ = cmd.Run()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if msg := strings.TrimSpace(clean(string(out))); msg != "" {
+			return fmt.Errorf("%s", firstLine(msg))
+		}
+		return err
+	}
+	return nil
+}
+
+func firstLine(s string) string {
+	l, _, _ := strings.Cut(s, "\n")
+	return l
 }
 
 const (
@@ -178,6 +230,7 @@ func panelLines(id string, w, h int) []string {
 		return []string{pDim + "No Claude in this tab." + pReset}
 	}
 	g := load(sessionTree(id))
+	cleanGraph(g) // what agents wrote never reaches a terminal raw (nor a \x1f into an id)
 	chaps := panelChapters(id, g)
 	if len(chaps) == 0 {
 		return []string{pDim + "No prompts yet." + pReset}
@@ -204,7 +257,7 @@ func panelLines(id string, w, h int) []string {
 	}
 	var wait []string
 	for _, n := range waiting {
-		q := n.Extra["question"]
+		q := clean(n.Extra["question"])
 		if q == "" {
 			q = n.Title
 		}
@@ -213,17 +266,17 @@ func panelLines(id string, w, h int) []string {
 			if i == 0 {
 				lead = "? "
 			}
-			wait = append(wait, tag(pWait+lead+l+pReset, "p:"+n.ID))
+			wait = append(wait, tag(pWait+lead+l+pReset, "p:"+id+":"+n.ID))
 		}
 	}
 
 	// a prompt: its line, and for Claude's current one, the answer under it
 	prompt := func(pid string) []string {
 		n := g.Nodes[pid]
-		mark, col, ref := "· ", "", "p:"+pid
+		mark, col, ref := "· ", "", "p:"+id+":"+pid
 		switch {
 		case pid == current:
-			mark, col, ref = "● ", pHere+pBold, "*p:"+pid
+			mark, col, ref = "● ", pHere+pBold, "*"+ref
 		case n.Status == "needs-you":
 			mark, col = "? ", pWait
 		case n.Status == "done":
@@ -232,7 +285,7 @@ func panelLines(id string, w, h int) []string {
 		out := []string{tag(col+"  "+mark+cut(n.Title, w-5)+pReset, ref)}
 		if pid == current && n.Outcome != "" {
 			for _, l := range wrapText(n.Outcome, w-6, 4) {
-				out = append(out, tag(pDim+"    "+l+pReset, "p:"+pid))
+				out = append(out, tag(pDim+"    "+l+pReset, "p:"+id+":"+pid))
 			}
 		}
 		return out
@@ -251,11 +304,23 @@ func panelLines(id string, w, h int) []string {
 		right := fmt.Sprint(len(c.ids))
 		line := arrow + cut(c.title, w-4-len(right)-1)
 		line += strings.Repeat(" ", max(1, w-1-visible(line)-len(right))) + right
-		return tag(col+line+pReset, "ch:"+c.first)
+		return tag(col+line+pReset, "ch:"+id+":"+c.first)
 	}
 
-	// olderN: how many chapters before the last are shown; others: whether
-	// those may stay open; nowN: prompts of the last chapter; decN: decisions
+	// The "now" chapter holds Claude's current prompt (the last one unless a
+	// rewind went back into an older branch). olderN: how many of the other
+	// chapters are shown, nearest to it first; others: whether those may stay
+	// open; nowN: prompts of the now chapter; decN: decisions.
+	nowAt := len(chaps) - 1
+	for i, c := range chaps {
+		for _, pid := range c.ids {
+			if pid == current {
+				nowAt = i
+			}
+		}
+	}
+	now := chaps[nowAt]
+	nowOpen := open[now.first]
 	build := func(olderN int, others bool, nowN, decN int) []string {
 		var out []string
 		if len(wait) > 0 {
@@ -263,27 +328,40 @@ func panelLines(id string, w, h int) []string {
 			out = append(out, wait...)
 			out = append(out, "")
 		}
-		older := chaps[:len(chaps)-1]
-		if olderN < len(older) {
-			out = append(out, pDim+"  … "+plural(len(older)-olderN, "earlier chapter")+pReset)
+		// the chapters kept are the olderN closest to the now chapter
+		keep := map[int]bool{nowAt: true}
+		for d := 1; len(keep) <= olderN && d < len(chaps); d++ {
+			for _, i := range []int{nowAt - d, nowAt + d} {
+				if i >= 0 && i < len(chaps) && len(keep) <= olderN {
+					keep[i] = true
+				}
+			}
 		}
-		for _, c := range older[len(older)-olderN:] {
+		if hidden := len(chaps) - len(keep); hidden > 0 {
+			out = append(out, pDim+cut("  … "+plural(hidden, "other chapter"), w-1)+pReset)
+		}
+		for i, c := range chaps {
+			if !keep[i] {
+				continue
+			}
+			if i == nowAt {
+				out = append(out, header(c, nowOpen))
+				if nowOpen {
+					if nowN < len(c.ids) {
+						out = append(out, pDim+"  …"+pReset)
+					}
+					for _, pid := range c.ids[len(c.ids)-nowN:] {
+						out = append(out, prompt(pid)...)
+					}
+				}
+				continue
+			}
 			isOpen := others && open[c.first]
 			out = append(out, header(c, isOpen))
 			if isOpen {
 				for _, pid := range c.ids {
 					out = append(out, prompt(pid)...)
 				}
-			}
-		}
-		last := chaps[len(chaps)-1]
-		out = append(out, header(last, open[last.first]))
-		if open[last.first] {
-			if nowN < len(last.ids) {
-				out = append(out, pDim+"  …"+pReset)
-			}
-			for _, pid := range last.ids[len(last.ids)-nowN:] {
-				out = append(out, prompt(pid)...)
 			}
 		}
 		if decN > 0 {
@@ -294,14 +372,14 @@ func panelLines(id string, w, h int) []string {
 					if i == 0 {
 						lead = "• "
 					}
-					out = append(out, tag(lead+l, "p:"+d[1]))
+					out = append(out, tag(lead+l, "p:"+id+":"+d[1]))
 				}
 			}
 		}
 		return out
 	}
 	olderN, others := len(chaps)-1, true
-	nowN, decN := len(chaps[len(chaps)-1].ids), min(len(decs), 8)
+	nowN, decN := len(now.ids), min(len(decs), 8)
 	out := build(olderN, others, nowN, decN)
 	if h <= 0 {
 		return out
@@ -312,13 +390,13 @@ func panelLines(id string, w, h int) []string {
 			others = false
 		case olderN > 2:
 			olderN--
-		case nowN > 6:
+		case nowOpen && nowN > 6:
 			nowN--
 		case decN > 2:
 			decN--
 		case olderN > 0:
 			olderN--
-		case nowN > 1:
+		case nowOpen && nowN > 1:
 			nowN--
 		case decN > 0:
 			decN--

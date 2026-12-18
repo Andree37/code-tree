@@ -57,7 +57,7 @@ func TestPanelFromHerdrEnv(t *testing.T) {
 		t.Fatalf("under herdr the panel is not cut to the height:\n%s", out)
 	}
 	cur := readConvo("s1")["current"]
-	if !strings.Contains(out, "\x1f*p:"+cur) || !strings.Contains(out, "\x1fch:p001") {
+	if !strings.Contains(out, "\x1f*p:s1:"+cur) || !strings.Contains(out, "\x1fch:s1:p001") {
 		t.Fatalf("ids missing (current %s):\n%q", cur, out)
 	}
 	// an id that is not a session (or a path) is ignored, not followed
@@ -85,29 +85,39 @@ func TestPanelActions(t *testing.T) {
 	}
 	env := []string{"CT_HOME=" + os.Getenv("CT_HOME"), "HERDR_ACTIVE_AGENT_SESSION_ID=s1",
 		"HERDR_RIGHT_PANEL_WIDTH=40", "HERDR_BIN_PATH=" + bin}
-	out := mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=ch:p001"), "panel")
+	out := mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=ch:s1:p001"), "panel")
 	if open := panelOpenChapters("s1", nil); !open["p001"] || !open["p003"] {
 		t.Fatalf("ch:p001 should open Part one: %v", open)
 	}
 	if !strings.Contains(stripSGR(out), "▾ Part one") {
 		t.Fatalf("the output already shows it open:\n%s", stripSGR(out))
 	}
-	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=ch:p003"), "panel")
+	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=ch:s1:p003"), "panel")
 	if open := panelOpenChapters("s1", nil); open["p003"] {
 		t.Fatalf("ch:p003 should close the last chapter: %v", open)
 	}
-	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=p:p002"), "panel")
+	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=p:s1:p002"), "panel")
 	got, _ := os.ReadFile(argsFile)
 	for _, want := range []string{"plugin\npane\nopen", "--plugin\nandree37.ct", "--placement\npopup", "CT_SEE_SESSION=s1", "CT_SEE_AT=p002"} {
 		if !strings.Contains(string(got), want) {
 			t.Fatalf("popup call misses %q:\n%s", want, got)
 		}
 	}
-	// ids are never paths
-	_ = os.Remove(argsFile)
-	mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=p:../x"), "panel")
-	if _, err := os.Stat(argsFile); err == nil {
-		t.Fatal("p:../x must not open anything")
+	// ids are never paths, and an id from another session does nothing
+	for _, act := range []string{"p:s1:../x", "p:s1:..", "p:other:p002", "p:p002"} {
+		_ = os.Remove(argsFile)
+		mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION="+act), "panel")
+		if _, err := os.Stat(argsFile); err == nil {
+			t.Fatalf("%s must not open anything", act)
+		}
+	}
+	// a popup that fails says so on top of the panel
+	fail := filepath.Join(t.TempDir(), "herdr")
+	_ = os.WriteFile(fail, []byte("#!/bin/sh\necho 'plugin andree37.ct is not installed' >&2\nexit 1\n"), 0o755)
+	env[len(env)-1] = "HERDR_BIN_PATH=" + fail
+	out = mustCT(t, t.TempDir(), append(env, "HERDR_RIGHT_PANEL_ACTION=p:s1:p002"), "panel")
+	if !strings.Contains(strings.Join(strings.Fields(stripSGR(out)), " "), "could not open ct see: plugin andree37.ct is not installed") {
+		t.Fatalf("popup failure not shown:\n%s", out)
 	}
 }
 
@@ -128,5 +138,44 @@ func TestPanelOddSizes(t *testing.T) {
 	env := []string{"CT_HOME=" + os.Getenv("CT_HOME"), "IC_HOME=" + t.TempDir()}
 	for _, size := range [][2]string{{"-5", "-5"}, {"0", "0"}, {"abc", "x"}, {"500", "1"}} {
 		mustCT(t, t.TempDir(), env, "panel", "--session", "s1", "--width", size[0], "--height", size[1])
+	}
+}
+
+// "." and ".." are never sessions, and a Claude without a tree creates nothing.
+func TestPanelSessionIDs(t *testing.T) {
+	paneWithTree(t)
+	for _, bad := range []string{".", "..", "", "../s1", "nope"} {
+		if isSession(bad) {
+			t.Fatalf("%q taken as a session", bad)
+		}
+	}
+	env := []string{"CT_HOME=" + os.Getenv("CT_HOME"), "HERDR_ACTIVE_AGENT_SESSION_ID=..",
+		"HERDR_RIGHT_PANEL_WIDTH=30", "HERDR_RIGHT_PANEL_ACTION=ch:..:zz", "IC_HOME=" + t.TempDir()}
+	mustCT(t, t.TempDir(), env, "panel")
+	if _, err := os.Stat(filepath.Join(os.Getenv("CT_HOME"), "panel")); err == nil {
+		t.Fatal("wrote a panel file into CT_HOME")
+	}
+}
+
+// At the narrowest width every line fits, the "others" line included, and the
+// chapter holding Claude's current prompt is the open one even when it is not last.
+func TestPanelNarrowAndRewoundChapter(t *testing.T) {
+	paneWithTree(t)
+	writeChapters("s1", []chapter{{first: "p001", title: "Part one"}, {first: "p002", title: "Part two"}, {first: "p003", title: "Part three"}})
+	for h := 1; h <= 14; h++ {
+		for _, l := range panelLines("s1", 16, h) {
+			text, _, _ := strings.Cut(stripSGR(l), "\x1f")
+			if visible(text) > 16 {
+				t.Fatalf("w16 h%d: %q", h, text)
+			}
+		}
+	}
+	updateConvo("s1", func(st convoState) { st["current"] = "p002" })
+	out := stripSGR(strings.Join(panelLines("s1", 40, 0), "\n"))
+	if !strings.Contains(out, "▾ Part two") || strings.Contains(out, "▾ Part three") {
+		t.Fatalf("the chapter with the current prompt should be the open one:\n%s", out)
+	}
+	if !strings.Contains(out, "● ") {
+		t.Fatalf("the current prompt is shown:\n%s", out)
 	}
 }
