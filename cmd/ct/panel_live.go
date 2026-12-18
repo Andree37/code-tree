@@ -49,6 +49,13 @@ type livePanel struct {
 	search  bool   // typing a search
 	query   []rune
 	drawn   string
+
+	// Another view in the same pane (ct away): its lines (each may end with
+	// "\x1f" and an id) and a signature that changes with them, and what Enter
+	// does with an id (true closes the pane).
+	source  func(w int) (lines []string, sig string)
+	onAct   func(id string) bool
+	closing bool
 }
 
 func cmdPanelLive(a *Args) {
@@ -59,11 +66,16 @@ func cmdPanelLive(a *Args) {
 		die("ct panel --live needs a terminal")
 	}
 	p := &livePanel{fixed: a.Get("session", ""), follow: true, focused: true, anchor: -1, clicked: -1}
+	// the title is what the herdr-ct plugin finds its panels by
+	runLivePanel(p, livePanelTitle, saved)
+}
+
+// runLivePanel runs p in this terminal until q, Enter that closes, or a signal.
+func runLivePanel(p *livePanel, title string, saved []byte) {
 	enter := func() {
 		stty("-icanon", "-echo", "min", "1")
-		// the title the herdr-ct plugin finds its panels by; alternate screen, no
-		// cursor, mouse clicks and wheel (SGR), focus reports
-		fmt.Print("\x1b]2;" + livePanelTitle + "\x07\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?1004h")
+		// alternate screen, no cursor, mouse clicks and wheel (SGR), focus reports
+		fmt.Print("\x1b]2;" + title + "\x07\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?1004h")
 	}
 	leave := func() {
 		fmt.Print("\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
@@ -152,6 +164,10 @@ func (p *livePanel) current() string {
 }
 
 func (p *livePanel) reload() {
+	if p.source != nil {
+		p.reloadSource()
+		return
+	}
 	id := p.current()
 	if id != p.session {
 		p.session, p.sel, p.top, p.follow = id, 0, 0, true
@@ -209,6 +225,30 @@ func (p *livePanel) reload() {
 		p.sel = p.anchor
 	}
 	p.clamp(p.follow)
+}
+
+// reloadSource: the lines of another view (p.source), rebuilt when its
+// signature changes; the cursor starts on the first line it can act on.
+func (p *livePanel) reloadSource() {
+	src, sig := p.source(p.w - 1)
+	sig = fmt.Sprintf("%d|%s", p.w, sig)
+	if sig == p.sig {
+		p.clamp(false)
+		return
+	}
+	first := p.sig == ""
+	p.sig = sig
+	p.lines, p.ids = nil, nil
+	for _, l := range src {
+		text, ref, _ := strings.Cut(l, "\x1f")
+		p.lines, p.ids = append(p.lines, text), append(p.ids, ref)
+	}
+	if first || p.sel >= len(p.ids) || p.ids[p.sel] == "" {
+		p.sel = -1
+		p.move(1)
+		p.top = 0
+	}
+	p.clamp(true)
 }
 
 // view: the rows that show lines (the search prompt takes the last one).
@@ -288,7 +328,14 @@ func (p *livePanel) move(d int) {
 }
 
 func (p *livePanel) act(i int) {
-	if i < 0 || i >= len(p.ids) || p.ids[i] == "" || p.session == "" {
+	if i < 0 || i >= len(p.ids) || p.ids[i] == "" {
+		return
+	}
+	if p.onAct != nil {
+		p.closing = p.onAct(p.ids[i])
+		return
+	}
+	if p.session == "" {
 		return
 	}
 	if note := panelAction(p.session, p.ids[i]); note != "" {
@@ -304,9 +351,15 @@ func (p *livePanel) key(k string) bool {
 	page := max(p.view()-2, 1)
 	switch k {
 	case "/":
-		p.search, p.query, p.sel, p.top, p.follow = true, nil, 0, 0, false
+		if p.source == nil {
+			p.search, p.query, p.sel, p.top, p.follow = true, nil, 0, 0, false
+		}
 	case "q":
 		return false
+	case "\x1b": // a popup view closes with Esc too
+		if p.source != nil {
+			return false
+		}
 	case "j", "\x1b[B", "\x1bOB":
 		p.move(1)
 	case "k", "\x1b[A", "\x1bOA":
@@ -335,7 +388,7 @@ func (p *livePanel) key(k string) bool {
 			p.mouse(k)
 		}
 	}
-	return true
+	return !p.closing
 }
 
 // mouse: "\x1b[<button;col;rowM" (press) or "...m" (release).
