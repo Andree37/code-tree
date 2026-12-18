@@ -619,6 +619,7 @@ func cmdTurn(a *Args) {
 		}
 	}
 	backfillTurns(tree, readPrompts(path))
+	nameTab(id)
 }
 
 // backfillTurns gives prompt nodes from before ct kept them their busy time

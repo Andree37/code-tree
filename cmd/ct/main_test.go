@@ -22,6 +22,12 @@ func TestMain(m *testing.M) {
 		main()
 		os.Exit(0)
 	}
+	// tests never reach a real herdr (a shell inside herdr has its socket set)
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "HERDR_") {
+			os.Unsetenv(k)
+		}
+	}
 	// tests must never message real sessions: a stub ic shadows the real one,
 	stub, err := os.MkdirTemp("", "ct-test-bin-")
 	if err != nil {

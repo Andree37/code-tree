@@ -4,12 +4,15 @@ package main
 // `ct run` explains itself and everything else works the same.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 func herdrBin() string {
@@ -73,4 +76,86 @@ func cmdRun(a *Args) {
 	appendLog(n, fmt.Sprintf("new %s agent started in herdr pane %s", agent, pane), who(a))
 	g.mutate(n)
 	fmt.Printf("%s: new %s agent in herdr pane %s\n", i, agent, pane)
+}
+
+// nameTab names the herdr tab this Claude runs in after the chapter it is in
+// now, so the tab bar reads as what each Claude works on. A name you gave the
+// tab stays: only a tab called by its number, by its folder or repo, or by what
+// ct called it before is renamed. CT_TAB_NAMES=0 turns it off.
+func nameTab(id string) {
+	bin, pane := herdrBin(), os.Getenv("HERDR_PANE_ID")
+	if bin == "" || pane == "" || os.Getenv("CT_TAB_NAMES") == "0" {
+		return
+	}
+	want := tabTitle(id)
+	if want == "" {
+		return
+	}
+	run := func(args ...string) []byte {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, bin, args...).Output()
+		if err != nil {
+			return nil
+		}
+		return out
+	}
+	var p struct {
+		Result struct {
+			Pane struct {
+				TabID string `json:"tab_id"`
+			} `json:"pane"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(run("pane", "get", pane), &p) != nil || p.Result.Pane.TabID == "" {
+		return
+	}
+	tab := p.Result.Pane.TabID
+	var t struct {
+		Result struct {
+			Tab struct {
+				Label  string `json:"label"`
+				Number int    `json:"number"`
+			} `json:"tab"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(run("tab", "get", tab), &t) != nil {
+		return
+	}
+	label, st := t.Result.Tab.Label, readConvo(id)
+	if label == want || !autoTabName(label, t.Result.Tab.Number, st) {
+		return
+	}
+	if run("tab", "rename", tab, want) != nil {
+		updateConvo(id, func(st convoState) { st["tab-name"] = want })
+	}
+}
+
+// autoTabName: a tab name nobody chose: its number, its folder's or repo's
+// name, or what ct named it before.
+func autoTabName(label string, number int, st convoState) bool {
+	switch {
+	case label == "", label == strconv.Itoa(number), label == st["tab-name"]:
+		return true
+	case st["repo"] != "" && label == filepath.Base(st["repo"]):
+		return true
+	case st["cwd"] != "" && label == filepath.Base(st["cwd"]):
+		return true
+	}
+	return false
+}
+
+// tabTitle: the title of the chapter Claude's current prompt is in, short.
+func tabTitle(id string) string {
+	g := load(sessionTree(id))
+	cleanGraph(g)
+	cur := readConvo(id)["current"]
+	for _, c := range panelChapters(id, g) {
+		for _, pid := range c.ids {
+			if pid == cur {
+				return cut(strings.Join(strings.Fields(c.title), " "), 24)
+			}
+		}
+	}
+	return ""
 }
